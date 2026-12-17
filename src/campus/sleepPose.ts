@@ -14,8 +14,8 @@ export const BED_METRICS = {
   pillowWidth: 1.04,
   pillowHeight: 0.115,
   pillowDepth: 0.46,
-  duvetStartZ: -0.42,
-  duvetEndZ: 1.03,
+  duvetStartZ: -0.44,
+  duvetEndZ: 1.04,
   duvetHalfWidth: 0.775,
 } as const;
 
@@ -26,7 +26,7 @@ export const BED_METRICS = {
  */
 export const SLEEP_BODY_TRANSFORM = {
   offsetX: -0.04,
-  offsetY: 0.86,
+  offsetY: 0.855,
   offsetZ: 0.8,
   tiltX: -Math.PI / 2,
   sideYaw: 1.02,
@@ -34,23 +34,23 @@ export const SLEEP_BODY_TRANSFORM = {
 
 /**
  * Cozy curled side-sleep joint configuration for StudentCharacter.
- * Right arm (lower/mattress side) reaches up beside the pillow edge;
- * left arm (upper side) rests warmly along the turned-down blanket edge;
- * both knees curl lightly forward without protruding past mattress or blanket height.
+ * Right arm (lower/mattress side) rests softly curled forward onto the pillow beside the cheek;
+ * left arm (upper side) tucks comfortably inside along the side under the raised duvet (never intersecting the cuff);
+ * both knees curl lightly forward while resting close to the mattress well inside blanket loft.
  */
 export const SLEEP_JOINT_ANGLES = {
   torsoRot: [-0.035, 0, 0.02] as readonly [number, number, number],
   headRot: [0.06, -0.16, -0.03] as readonly [number, number, number],
-  leftArmRot: [-0.52, 0.14, 0.16] as readonly [number, number, number],
-  leftForearmRot: [-0.88, 0.08, 0.14] as readonly [number, number, number],
-  leftHandRot: [0.18, 0, 0] as readonly [number, number, number],
-  rightArmRot: [-2.22, 0.24, -0.34] as readonly [number, number, number],
-  rightForearmRot: [-0.86, 0, -0.22] as readonly [number, number, number],
-  rightHandRot: [0.2, 0, 0] as readonly [number, number, number],
-  leftLegRot: [-0.46, 0, 0.14] as readonly [number, number, number],
-  leftKneeRot: [0.64, 0, 0] as readonly [number, number, number],
-  rightLegRot: [-0.32, 0, 0.04] as readonly [number, number, number],
-  rightKneeRot: [0.5, 0, 0] as readonly [number, number, number],
+  leftArmRot: [-0.24, 0.06, 0.1] as readonly [number, number, number],
+  leftForearmRot: [-0.36, 0.04, 0.2] as readonly [number, number, number],
+  leftHandRot: [0.08, 0, 0] as readonly [number, number, number],
+  rightArmRot: [-1.42, -0.32, -0.14] as readonly [number, number, number],
+  rightForearmRot: [-1.05, 0.12, 0.26] as readonly [number, number, number],
+  rightHandRot: [0.16, 0, 0] as readonly [number, number, number],
+  leftLegRot: [-0.34, 0, 0.24] as readonly [number, number, number],
+  leftKneeRot: [0.54, 0, 0] as readonly [number, number, number],
+  rightLegRot: [-0.24, 0, 0.06] as readonly [number, number, number],
+  rightKneeRot: [0.42, 0, 0] as readonly [number, number, number],
 } as const;
 
 function clamp01(value: number): number {
@@ -106,8 +106,8 @@ export function evaluateDuvetTopY(x: number, z: number, occupied = true): number
   const effectiveVz = clamp01((z - (duvetStartZ + neckDip)) / Math.max(0.2, length - neckDip));
 
   const sideEnvelope = Math.pow(Math.max(0, 1 - Math.pow(ux, 2.8)), 0.56);
-  const headRoll = smoothstep01(effectiveVz / 0.08);
-  const footRoll = smoothstep01((1 - vz) / 0.14);
+  const headRoll = smoothstep01(effectiveVz / 0.065);
+  const footRoll = smoothstep01((1 - vz) / 0.1);
 
   // Subtle overhanging side drop onto mattress flanks (stays cleanly above bed frame y=0.46)
   const overhangDrop = ux > 0.84 ? smoothstep01((ux - 0.84) / 0.16) * 0.045 : 0;
@@ -122,23 +122,24 @@ export function evaluateDuvetTopY(x: number, z: number, occupied = true): number
     return mattressTopY - overhangDrop + Math.max(0.012, baseLoft + ripple);
   }
 
-  // Occupied body dome: spans chest (-0.28) -> ribs/hip (0.08) -> curled knees (x ~ 0.12, z ~ 0.35) -> feet (z ~ 0.72)
+  // Occupied body dome: spans collar/ribs (-0.34) -> hip/bent knees (0.30) -> ankles/shoe toes (+0.84)
   const chestLoft =
-    Math.exp(-(((x - 0.01) / 0.4) ** 2) - (((z + 0.14) / 0.38) ** 2)) * 0.355;
+    Math.exp(-(((x - 0.0) / 0.45) ** 2) - (((z + 0.14) / 0.38) ** 2)) * 0.41;
   const hipKneeLoft =
-    Math.exp(-(((x - 0.12) / 0.42) ** 2) - (((z - 0.32) / 0.45) ** 2)) * 0.385;
+    Math.exp(-(((x - 0.1) / 0.45) ** 2) - (((z - 0.32) / 0.46) ** 2)) * 0.42;
   const shinFootLoft =
-    Math.exp(-(((x - 0.06) / 0.36) ** 2) - (((z - 0.68) / 0.32) ** 2)) * 0.32;
+    Math.exp(-(((x - 0.05) / 0.42) ** 2) - (((z - 0.66) / 0.36) ** 2)) * 0.38;
 
   const bodyRise = Math.max(chestLoft, hipKneeLoft, shinFootLoft);
-  const quiltThickness = 0.085 * sideEnvelope * (0.28 + 0.72 * headRoll) * footRoll;
+  const quiltThickness = 0.095 * sideEnvelope * (0.32 + 0.68 * headRoll) * footRoll;
   const fabricFolds =
-    (Math.sin(x * 6.8 + z * 3.1) * 0.01 + Math.cos(z * 5.4 - x * 2.2) * 0.008) *
+    (Math.sin(x * 6.8 + z * 3.1) * 0.009 + Math.cos(z * 5.4 - x * 2.2) * 0.007) *
     sideEnvelope *
     headRoll *
     footRoll;
 
-  const occupiedRise = (quiltThickness + bodyRise * (0.35 + 0.65 * headRoll) * footRoll + fabricFolds) * sideEnvelope;
+  const occupiedRise =
+    (quiltThickness + bodyRise * (0.45 + 0.55 * headRoll) * footRoll + fabricFolds) * sideEnvelope;
   return mattressTopY - overhangDrop + Math.max(0.014, occupiedRise);
 }
 
