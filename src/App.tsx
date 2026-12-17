@@ -13,7 +13,7 @@ import { BookOpen, GraduationCap, Loader2, Settings } from 'lucide-react';
 const Dashboard = lazy(() => import('./components/Dashboard'));
 const History = lazy(() => import('./components/History'));
 const AccountModal = lazy(() => import('./components/AccountModal'));
-const Library3D = lazy(() => import('./components/Library3D'));
+const Campus = lazy(() => import('./campus/Campus'));
 
 type Tab = 'timer' | 'dashboard' | 'history' | 'library';
 type EntryMode = 'loading' | 'welcome' | 'guest' | 'signed-in';
@@ -36,7 +36,7 @@ class LibraryTabErrorBoundary extends Component<{
     if (this.state.hasError) {
       return (
         <div role="alert" className="mx-auto flex h-full min-h-[440px] max-w-xl flex-col items-center justify-center gap-3 px-6 text-center">
-          <div className="text-base font-semibold text-gray-800 dark:text-gray-100">The library could not be opened</div>
+          <div className="text-base font-semibold text-gray-800 dark:text-gray-100">The campus could not be opened</div>
           <p className="text-sm text-gray-500 dark:text-gray-400">The rest of StudyHub is still available. Reload the page to retry the library.</p>
           <button type="button" onClick={() => window.location.reload()} className="rounded-xl bg-emerald-600 px-4 py-2 text-sm font-semibold text-white hover:bg-emerald-700">Reload StudyHub</button>
         </div>
@@ -47,7 +47,7 @@ class LibraryTabErrorBoundary extends Component<{
 }
 
 export default function App() {
-  const [activeTab, setActiveTab] = useState<Tab>('timer');
+  const [activeTab, setActiveTab] = useState<Tab>(()=>location.hash.startsWith('#room=')?'library':'timer');
   const [hasOpenedLibrary, setHasOpenedLibrary] = useState(false);
   const [isAccountOpen, setIsAccountOpen] = useState(false);
   const [entryMode, setEntryMode] = useState<EntryMode>('loading');
@@ -195,13 +195,13 @@ export default function App() {
                     <div className="text-center">
                       <Loader2 size={32} className="animate-spin text-emerald-500 mx-auto mb-3" />
                       <p className="text-gray-500 dark:text-gray-400 text-sm">
-                        Loading 3D Library...
+                        Loading campus...
                       </p>
                     </div>
                   </div>
                 }
               >
-                <Library3D
+                <Campus key={user?.id || 'guest'}
                   isActive={activeTab === 'library'}
                   onExitToApp={() => setActiveTab('timer')}
                 />

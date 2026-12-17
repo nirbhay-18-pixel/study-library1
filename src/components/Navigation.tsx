@@ -12,7 +12,7 @@ export default function Navigation({ activeTab, onTabChange }: NavigationProps) 
     { id: 'timer' as Tab, icon: Timer, label: 'Study' },
     { id: 'dashboard' as Tab, icon: BarChart3, label: 'Stats' },
     { id: 'history' as Tab, icon: History, label: 'History' },
-    { id: 'library' as Tab, icon: BookOpen, label: 'Library' },
+    { id: 'library' as Tab, icon: BookOpen, label: 'Campus' },
   ];
 
   return (

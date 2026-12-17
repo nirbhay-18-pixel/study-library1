@@ -9,7 +9,6 @@ import {
   useState,
   type ErrorInfo,
   type MutableRefObject,
-  type PointerEvent as ReactPointerEvent,
   type ReactNode,
 } from 'react';
 import { Canvas, useFrame, useThree } from '@react-three/fiber';
@@ -22,6 +21,7 @@ import {
   Armchair,
   BookOpen,
   Clock3,
+  DoorOpen,
   EyeOff,
   Gamepad2,
   Globe,
@@ -60,23 +60,43 @@ import {
   ENTRANCE_DOOR_HALF_WIDTH,
   ENTRANCE_PORCH_HALF_WIDTH,
   ENTRANCE_PORCH_MIN_Z,
+  ENTRANCE_STAIRS_MIN_Z,
+  LIBRARY_CAMPUS_ENTRY_POS,
   LIBRARY_COLUMNS,
   MAX_LIBRARY_DESKS,
   computeRoomSeatCount,
   createDeskPositions,
   findNearestReachableDesk,
   findSafeStandPosition,
+  getLibraryEntranceElevation,
   getRoomBounds,
+  getLibraryCameraBounds,
+  getLibraryCameraObstacles,
   getSideBookshelfZPositions,
   isBlockedPlayerPosition,
   isPointNearEntranceDoor,
-  resolveThirdPersonCameraPosition,
+  shouldExitLibraryViaGate,
   type RoomBounds,
 } from '../utils/libraryLayout';
+import {
+  SharedThirdPersonCamera,
+  computeCameraRelativeMovement,
+  loadCameraSensitivity,
+  saveCameraSensitivity,
+  useThirdPersonCameraControls,
+  type CameraViewState,
+} from '../utils/thirdPersonCamera';
 import { formatTimerClock, calculateLiveElapsed } from '../utils/timer';
 import { formatSessionLabel, getTodayLocalKey, toLocalDateKey } from '../utils/dates';
 import StudentInsights from './StudentInsights';
+import { FacadeSignboard } from './FacadeSignboard';
 import { StudyHubFocusWall, DEFAULT_FOCUS_BOARD_CONFIG } from './LibraryFocusWall';
+import {
+  FoodMesh,
+  evaluateDrinkingPose,
+  evaluateEatingState,
+  resolveFoodConfig,
+} from '../campus/foods';
 import VirtualJoystick, { type JoystickState } from './VirtualJoystick';
 import CharacterCustomizer from './CharacterCustomizer';
 import {
@@ -429,7 +449,7 @@ const BOOK_COLORS = [
   '#6C4A73', '#2F6B59', '#9B3F45', '#C18B35', '#536878', '#73513D',
 ];
 
-function createSharedAssets(anisotropy = 4): SharedLibraryAssets {
+export function createSharedAssets(anisotropy = 4): SharedLibraryAssets {
   const keyboardTexture = createKeyboardTexture(anisotropy);
   const floorTexture = createWoodFloorTexture(anisotropy);
   const wallTexture = createWallTexture(anisotropy);
@@ -579,7 +599,7 @@ function createSharedAssets(anisotropy = 4): SharedLibraryAssets {
  * depth testing (`depthTest = true`) so labels occlude naturally behind walls,
  * desks, and wall-mounted objects instead of rendering through them.
  */
-function SpriteLabel({
+export function SpriteLabel({
   text,
   position,
   width = 1.15,
@@ -866,7 +886,10 @@ export const SEATED_STUDY_POSE = {
   lecture: { shoulderX: -0.715, armZ: 0.25, forearmX: -0.55, forearmY: 0.02, handX: 1.12 },
 } as const;
 
-function StudentCharacter({
+export function StudentCharacter({
+  activity,
+  food,
+  foodAt,
   color,
   appearance,
   seated = false,
@@ -883,6 +906,9 @@ function StudentCharacter({
   walking?: boolean;
   isStudying?: boolean;
   movementRef?: MutableRefObject<MovementInput>;
+  activity?: string;
+  food?: string;
+  foodAt?: number;
   remoteMovingRef?: MutableRefObject<boolean>;
   studyMode?: StudyMode;
   assets: SharedLibraryAssets;
@@ -901,6 +927,7 @@ function StudentCharacter({
   } = charAppearance;
 
   const bodyRef = useRef<THREE.Mesh>(null);
+  const torsoRef = useRef<THREE.Group>(null);
   const headRef = useRef<THREE.Group>(null);
   const leftArmRef = useRef<THREE.Group>(null);
   const rightArmRef = useRef<THREE.Group>(null);
@@ -910,6 +937,11 @@ function StudentCharacter({
   const rightHandRef = useRef<THREE.Group>(null);
   const leftLegRef = useRef<THREE.Group>(null);
   const rightLegRef = useRef<THREE.Group>(null);
+  const leftEyeRef = useRef<THREE.Group>(null);
+  const rightEyeRef = useRef<THREE.Group>(null);
+  const mouthMeshRef = useRef<THREE.Mesh>(null);
+  const heldFoodRef = useRef<THREE.Group>(null);
+  const heldUtensilRef = useRef<THREE.Group>(null);
 
   const shirtMaterial = useMemo(
     () => new THREE.MeshStandardMaterial({ color, roughness: 0.76 }),
@@ -965,15 +997,26 @@ function StudentCharacter({
     return undefined;
   }, [trouserMaterial, assets.trouserMat]);
 
+  const isSeatedRestPose = seated && (activity === 'rest' || activity === 'watch');
   const bodyY = seated ? 0.92 : 1.01;
   const neckY = seated ? 1.25 : 1.35;
   const headY = seated ? 1.44 : 1.54;
-  const shoulderY = seated ? SEATED_STUDY_POSE.shoulderY : 1.26;
+  const shoulderY = seated
+    ? isSeatedRestPose
+      ? 0.99
+      : SEATED_STUDY_POSE.shoulderY
+    : 1.26;
   const shoulderZ = SEATED_STUDY_POSE.shoulderZ;
   const hipY = seated ? SEATED_STUDY_POSE.hipY : 0.72;
   const seatedOffsetY = seated ? hipY : 0;
   const seatedOffsetZ = seated ? SEATED_STUDY_POSE.offsetZ : 0;
-  const seatedLeanX = seated ? SEATED_STUDY_POSE.leanX : 0;
+  const seatedLeanX = seated
+    ? activity === 'read'
+      ? 0.05
+      : activity === 'rest'
+      ? -0.04
+      : SEATED_STUDY_POSE.leanX
+    : 0;
   const localBodyY = bodyY - seatedOffsetY;
   const localNeckY = neckY - seatedOffsetY;
   const localHeadY = headY - seatedOffsetY;
@@ -1002,11 +1045,14 @@ function StudentCharacter({
     if (headRef.current) {
       headRef.current.rotation.z = Math.sin(t * 0.7) * (seated ? 0.015 : 0.022);
       headRef.current.rotation.x = seated
-        ? (studyMode === 'lecture' ? 0.06 : 0.2) + Math.sin(t * 0.45) * 0.025
+        ? !activity || activity === 'study'
+          ? (studyMode === 'lecture' ? 0.06 : 0.2) + Math.sin(t * 0.45) * 0.025
+          : 0.04 + Math.sin(t * 0.5) * 0.02
         : Math.sin(t * 0.6) * 0.02;
     }
 
-    if (seated) {
+    const isDeskStudyPose = seated && (!activity || activity === 'study');
+    if (isDeskStudyPose) {
       const isLecture = studyMode === 'lecture';
       const pose = isLecture ? SEATED_STUDY_POSE.lecture : SEATED_STUDY_POSE.book;
       const baseShoulderX = pose.shoulderX;
@@ -1015,75 +1061,320 @@ function StudentCharacter({
       const baseHandX = pose.handX;
 
       if (leftArmRef.current) {
-        leftArmRef.current.rotation.x = baseShoulderX;
-        leftArmRef.current.rotation.z = baseArmZ;
+        leftArmRef.current.rotation.set(baseShoulderX, 0, baseArmZ);
       }
       if (rightArmRef.current) {
-        rightArmRef.current.rotation.x = baseShoulderX;
-        rightArmRef.current.rotation.z = -baseArmZ;
+        rightArmRef.current.rotation.set(baseShoulderX, 0, -baseArmZ);
       }
       if (leftForearmRef.current) {
-        leftForearmRef.current.rotation.x =
+        leftForearmRef.current.rotation.set(
           baseForearmX +
-          (isLecture
-            ? Math.sin(t * 7.2) * 0.016 * activeStudy
-            : Math.sin(t * 1.1) * 0.008 * activeStudy);
-        leftForearmRef.current.rotation.y = isLecture ? 0.02 : 0.02;
+            (isLecture
+              ? Math.sin(t * 7.2) * 0.016 * activeStudy
+              : Math.sin(t * 1.1) * 0.008 * activeStudy),
+          0.02,
+          0
+        );
       }
       if (rightForearmRef.current) {
         const pageScan =
           !isLecture && isStudying ? Math.sin(t * 0.85) * 0.022 : 0;
-        rightForearmRef.current.rotation.x =
+        rightForearmRef.current.rotation.set(
           baseForearmX +
-          (isLecture
-            ? Math.sin(t * 7.2 + 1.4) * 0.016 * activeStudy
-            : Math.sin(t * 1.1 + 1.0) * 0.008 * activeStudy);
-        rightForearmRef.current.rotation.y = (isLecture ? -0.02 : -0.02) + pageScan;
+            (isLecture
+              ? Math.sin(t * 7.2 + 1.4) * 0.016 * activeStudy
+              : Math.sin(t * 1.1 + 1.0) * 0.008 * activeStudy),
+          -0.02 + pageScan,
+          0
+        );
       }
       if (leftHandRef.current) {
-        leftHandRef.current.rotation.x =
-          baseHandX + (isLecture ? Math.max(0, Math.sin(t * 7.2)) * 0.08 * activeStudy : 0);
-        leftHandRef.current.rotation.z = isLecture
-          ? Math.sin(t * 7.2) * 0.025 * activeStudy
-          : 0;
+        leftHandRef.current.rotation.set(
+          baseHandX + (isLecture ? Math.max(0, Math.sin(t * 7.2)) * 0.08 * activeStudy : 0),
+          0,
+          isLecture ? Math.sin(t * 7.2) * 0.025 * activeStudy : 0
+        );
       }
       if (rightHandRef.current) {
-        rightHandRef.current.rotation.x =
+        rightHandRef.current.rotation.set(
           baseHandX +
-          (isLecture
-            ? Math.max(0, Math.sin(t * 7.2 + 1.4)) * 0.08 * activeStudy
-            : Math.max(0, Math.sin(t * 0.9)) * 0.02 * activeStudy);
-        rightHandRef.current.rotation.z = isLecture
-          ? Math.sin(t * 7.2 + 1.2) * 0.025 * activeStudy
-          : Math.sin(t * 0.9) * 0.02 * activeStudy;
+            (isLecture
+              ? Math.max(0, Math.sin(t * 7.2 + 1.4)) * 0.08 * activeStudy
+              : Math.max(0, Math.sin(t * 0.9)) * 0.02 * activeStudy),
+          0,
+          isLecture
+            ? Math.sin(t * 7.2 + 1.2) * 0.025 * activeStudy
+            : Math.sin(t * 0.9) * 0.02 * activeStudy
+        );
+      }
+    } else if (seated) {
+      if (activity === 'sit') {
+        // Seated at a dining/patio table: extend forearms forward cleanly onto tabletop surface (y ~ 0.92m)
+        if (leftArmRef.current) leftArmRef.current.rotation.set(-0.68, 0.08, 0.16);
+        if (rightArmRef.current) rightArmRef.current.rotation.set(-0.68, -0.08, -0.16);
+        if (leftForearmRef.current) leftForearmRef.current.rotation.set(-1.16, -0.04, 0);
+        if (rightForearmRef.current) rightForearmRef.current.rotation.set(-1.16, 0.04, 0);
+        if (leftHandRef.current) leftHandRef.current.rotation.set(1.62, 0, 0);
+        if (rightHandRef.current) rightHandRef.current.rotation.set(1.62, 0, 0);
+      } else {
+        // Relaxed bench/sofa seated posture: drop shoulders & rest palms cleanly on the bench/cushion beside hips (~0.50-0.52m)
+        if (leftArmRef.current) leftArmRef.current.rotation.set(0.06, 0, -0.25);
+        if (rightArmRef.current) rightArmRef.current.rotation.set(0.06, 0, 0.25);
+        if (leftForearmRef.current) leftForearmRef.current.rotation.set(-0.16, 0, 0.21);
+        if (rightForearmRef.current) rightForearmRef.current.rotation.set(-0.16, 0, -0.21);
+        if (leftHandRef.current) leftHandRef.current.rotation.set(0.36, 0, 0);
+        if (rightHandRef.current) rightHandRef.current.rotation.set(0.36, 0, 0);
       }
     } else {
       if (leftArmRef.current) {
-        leftArmRef.current.rotation.x = 0.03 + Math.sin(step) * 0.48 * walkAmount;
-        leftArmRef.current.rotation.z = 0.05;
+        leftArmRef.current.rotation.set(0.03 + Math.sin(step) * 0.48 * walkAmount, 0, 0.05);
       }
       if (rightArmRef.current) {
-        rightArmRef.current.rotation.x = 0.03 - Math.sin(step) * 0.48 * walkAmount;
-        rightArmRef.current.rotation.z = -0.05;
+        rightArmRef.current.rotation.set(0.03 - Math.sin(step) * 0.48 * walkAmount, 0, -0.05);
       }
       if (leftForearmRef.current) {
-        leftForearmRef.current.rotation.x = isMoving ? -0.25 : -0.06;
-        leftForearmRef.current.rotation.y = 0;
+        leftForearmRef.current.rotation.set(isMoving ? -0.25 : -0.06, 0, 0);
       }
       if (rightForearmRef.current) {
-        rightForearmRef.current.rotation.x = isMoving ? -0.25 : -0.06;
-        rightForearmRef.current.rotation.y = 0;
+        rightForearmRef.current.rotation.set(isMoving ? -0.25 : -0.06, 0, 0);
       }
       if (leftHandRef.current) {
-        leftHandRef.current.rotation.x = 0;
-        leftHandRef.current.rotation.z = 0;
+        leftHandRef.current.rotation.set(0, 0, 0);
       }
       if (rightHandRef.current) {
-        rightHandRef.current.rotation.x = 0;
-        rightHandRef.current.rotation.z = 0;
+        rightHandRef.current.rotation.set(0, 0, 0);
       }
     }
 
+    const smoothstep = (v: number) => {
+      const c = THREE.MathUtils.clamp(v, 0, 1);
+      return c * c * (3 - 2 * c);
+    };
+
+    if (leftEyeRef.current && rightEyeRef.current) {
+      const targetEyeY =
+        activity === 'sleep'
+          ? Math.max(0.08, baseEyeScaleY * 0.1)
+          : baseEyeScaleY * moodEyeScaleY;
+      leftEyeRef.current.scale.set(baseEyeScaleX, targetEyeY, 1);
+      rightEyeRef.current.scale.set(baseEyeScaleX, targetEyeY, 1);
+    }
+
+    const baseMouthScaleY =
+      expression === 'excited'
+        ? 2.3
+        : expression === 'tough'
+        ? 1.2
+        : expression === 'tired'
+        ? 1.0
+        : 1.05;
+    const baseMouthScaleX =
+      expression === 'excited'
+        ? 1.28
+        : expression === 'tough'
+        ? 1.18
+        : expression === 'tired'
+        ? 0.74
+        : 1.02;
+
+    if (mouthMeshRef.current) {
+      mouthMeshRef.current.scale.set(baseMouthScaleX, baseMouthScaleY, 1.05);
+    }
+
+    if (torsoRef.current) {
+      torsoRef.current.rotation.x = seatedLeanX;
+    }
+
+    if (activity === 'sleep') {
+      if (leftArmRef.current) {
+        leftArmRef.current.rotation.set(0.06, 0, 0.08);
+      }
+      if (rightArmRef.current) {
+        rightArmRef.current.rotation.set(0.06, 0, -0.08);
+      }
+      if (leftForearmRef.current) leftForearmRef.current.rotation.set(-0.08, 0, 0);
+      if (rightForearmRef.current) rightForearmRef.current.rotation.set(-0.08, 0, 0);
+      if (leftHandRef.current) leftHandRef.current.rotation.set(0, 0, 0);
+      if (rightHandRef.current) rightHandRef.current.rotation.set(0, 0, 0);
+      if (headRef.current) {
+        headRef.current.rotation.x = 0.05;
+        headRef.current.rotation.z = Math.sin(t * 0.6) * 0.03;
+      }
+      if (bodyRef.current) {
+        bodyRef.current.position.y = localBodyY + Math.sin(t * 1.35) * 0.008;
+      }
+    } else if (activity === 'eat') {
+      const cfg = resolveFoodConfig(food);
+      const elapsedMs = foodAt ? Math.max(0, Date.now() - foodAt) : t * 1000;
+      const state = evaluateEatingState(food, elapsedMs);
+      const p = state.cycleProgress;
+
+      if (state.finished) {
+        if (leftArmRef.current) leftArmRef.current.rotation.set(-0.36, 0, 0.14);
+        if (leftForearmRef.current) leftForearmRef.current.rotation.set(-0.42, 0, 0);
+        if (rightArmRef.current) rightArmRef.current.rotation.set(-0.36, 0, -0.14);
+        if (rightForearmRef.current) rightForearmRef.current.rotation.set(-0.42, 0, 0);
+        if (rightHandRef.current) rightHandRef.current.rotation.set(0.2, 0, 0);
+        if (heldFoodRef.current) heldFoodRef.current.visible = false;
+        if (heldUtensilRef.current) heldUtensilRef.current.visible = false;
+        if (headRef.current) {
+          headRef.current.rotation.x = 0.06 + Math.sin(t * 1.5) * 0.03;
+          headRef.current.rotation.z = 0;
+        }
+      } else if (cfg.eatingStyle === 'sip') {
+        const drink = evaluateDrinkingPose(p);
+        if (torsoRef.current) {
+          torsoRef.current.rotation.x = seatedLeanX + drink.forwardLean * 0.2;
+        }
+        if (leftArmRef.current) {
+          leftArmRef.current.rotation.set(-0.42 - drink.forwardLean * 0.08, 0, 0.14);
+        }
+        if (leftForearmRef.current) {
+          leftForearmRef.current.rotation.set(-0.36, 0, 0);
+        }
+        if (rightArmRef.current) {
+          rightArmRef.current.rotation.set(drink.shoulderX, drink.shoulderY, drink.shoulderZ);
+        }
+        if (rightForearmRef.current) {
+          rightForearmRef.current.rotation.set(drink.elbowX, 0, drink.elbowZ);
+        }
+        if (rightHandRef.current) {
+          rightHandRef.current.rotation.set(drink.wristX, 0, 0.06 * drink.bringToMouth);
+        }
+        if (heldUtensilRef.current) heldUtensilRef.current.visible = false;
+        if (heldFoodRef.current) {
+          heldFoodRef.current.visible = state.hasFoodInHand;
+          heldFoodRef.current.scale.setScalar(1);
+        }
+        if (mouthMeshRef.current) {
+          mouthMeshRef.current.scale.set(
+            baseMouthScaleX * (1 + drink.sipTilt * 0.08),
+            Math.max(0.65, baseMouthScaleY + drink.sipTilt * 0.45 - drink.swallow * 0.2),
+            1.12
+          );
+        }
+        if (headRef.current) {
+          headRef.current.rotation.x = drink.headX;
+          headRef.current.rotation.z = Math.sin(t * 1.1) * 0.018;
+        }
+      } else {
+        // Compute forward torso lean toward plate vs seated upright, plus arm travel & chew kinematics.
+        let forwardLean = 0;
+        let bringToMouth = 0;
+        let jawOpen = 0;
+        let chew = 0;
+        let swallow = 0;
+
+        if (state.phase === 'reach') {
+          const u = smoothstep(p / 0.16);
+          forwardLean = u;
+          bringToMouth = 0;
+        } else if (state.phase === 'pickup') {
+          const u = smoothstep((p - 0.16) / 0.08);
+          forwardLean = 1 - u * 0.45;
+          bringToMouth = u * 0.15;
+        } else if (state.phase === 'bring') {
+          const u = smoothstep((p - 0.24) / 0.2);
+          forwardLean = 0.55 * (1 - u);
+          bringToMouth = 0.15 + u * 0.85;
+          jawOpen = u > 0.65 ? smoothstep((u - 0.65) / 0.35) : 0;
+        } else if (state.phase === 'bite') {
+          const u = smoothstep((p - 0.44) / 0.12);
+          forwardLean = 0;
+          bringToMouth = 1 - u * 0.12;
+          jawOpen = 1 - u * 0.65;
+        } else if (state.phase === 'lower') {
+          const u = smoothstep((p - 0.56) / 0.12);
+          forwardLean = u * 0.35;
+          bringToMouth = 0.88 * (1 - u);
+          chew = u * 0.5;
+        } else if (state.phase === 'chew') {
+          const u = (p - 0.68) / 0.2;
+          forwardLean = 0.15;
+          bringToMouth = 0;
+          chew = Math.abs(Math.sin(u * Math.PI * 4));
+        } else {
+          // swallow phase (0.88..1.00)
+          const u = (p - 0.88) / 0.12;
+          forwardLean = u * 0.35;
+          bringToMouth = 0;
+          swallow = Math.sin(u * Math.PI);
+        }
+
+        if (torsoRef.current) {
+          torsoRef.current.rotation.x = seatedLeanX + forwardLean * 0.26;
+        }
+        if (leftArmRef.current) {
+          leftArmRef.current.rotation.set(-0.42 - forwardLean * 0.1, 0, 0.14);
+        }
+        if (leftForearmRef.current) {
+          leftForearmRef.current.rotation.set(-0.36, 0, 0);
+        }
+
+        // Reach stretches forward & down to the dish; lift bends elbow & sweeps hand inward right to the mouth.
+        if (rightArmRef.current) {
+          const shoulderX = THREE.MathUtils.lerp(-0.56, -1.3, bringToMouth) - forwardLean * 0.22 * (1 - bringToMouth);
+          const shoulderY = THREE.MathUtils.lerp(-0.18, -0.32, bringToMouth);
+          const shoulderZ = THREE.MathUtils.lerp(-0.12, -0.4, bringToMouth);
+          rightArmRef.current.rotation.set(shoulderX, shoulderY, shoulderZ);
+        }
+        if (rightForearmRef.current) {
+          const elbowX = THREE.MathUtils.lerp(-0.28, -1.72, bringToMouth) + forwardLean * 0.06 * (1 - bringToMouth);
+          const elbowZ = THREE.MathUtils.lerp(-0.04, -0.2, bringToMouth);
+          rightForearmRef.current.rotation.set(elbowX, 0, elbowZ);
+        }
+        if (rightHandRef.current) {
+          const targetWristX = cfg.eatingStyle === 'utensil' ? 0.68 : 0.78;
+          const wristX = THREE.MathUtils.lerp(0.18, targetWristX, bringToMouth);
+          rightHandRef.current.rotation.set(wristX, 0, bringToMouth * 0.1);
+        }
+        if (heldUtensilRef.current) {
+          heldUtensilRef.current.visible =
+            cfg.eatingStyle === 'utensil' &&
+            (state.phase === 'pickup' ||
+              state.phase === 'bring' ||
+              state.phase === 'bite' ||
+              state.phase === 'lower');
+        }
+        if (heldFoodRef.current) {
+          const showFood = state.hasFoodInHand && state.handPortionScale > 0.01;
+          heldFoodRef.current.visible = showFood;
+          heldFoodRef.current.scale.setScalar(showFood ? state.handPortionScale : 0.001);
+        }
+        if (mouthMeshRef.current) {
+          const openAmt = jawOpen * 1.65 + chew * 1.25 - swallow * 0.2;
+          mouthMeshRef.current.scale.set(
+            baseMouthScaleX * (1 + jawOpen * 0.22 + chew * 0.18),
+            Math.max(0.65, baseMouthScaleY + openAmt),
+            1.15
+          );
+        }
+        if (headRef.current) {
+          headRef.current.rotation.x =
+            0.08 +
+            forwardLean * 0.24 -
+            bringToMouth * 0.04 +
+            jawOpen * 0.06 +
+            chew * 0.055 +
+            swallow * 0.09;
+          headRef.current.rotation.z = Math.sin(t * 1.4) * 0.025;
+        }
+      }
+    } else if (activity === 'phone' || activity === 'play') {
+      if (rightArmRef.current) rightArmRef.current.rotation.set(-0.84, 0.24, -0.32);
+      if (rightForearmRef.current) rightForearmRef.current.rotation.set(-1.42, 0, 0);
+      if (rightHandRef.current) rightHandRef.current.rotation.set(1.05, 0, 0);
+      if (headRef.current) headRef.current.rotation.x = 0.24;
+    } else if (activity === 'read') {
+      if (leftArmRef.current) leftArmRef.current.rotation.set(-0.46, 0.16, 0.14);
+      if (rightArmRef.current) rightArmRef.current.rotation.set(-0.46, -0.16, -0.14);
+      if (leftForearmRef.current) leftForearmRef.current.rotation.set(-0.78, -0.1, 0);
+      if (rightForearmRef.current) rightForearmRef.current.rotation.set(-0.78, 0.1, 0);
+      if (leftHandRef.current) leftHandRef.current.rotation.set(0.4, 0, -0.2);
+      if (rightHandRef.current) rightHandRef.current.rotation.set(0.4, 0, 0.2);
+      if (headRef.current) headRef.current.rotation.x = 0.2 + Math.sin(t * 0.7) * 0.025;
+    }
+    if (activity === 'rest' && headRef.current) headRef.current.rotation.x = -0.08 + 0.03 * Math.sin(t);
     if (leftLegRef.current) {
       leftLegRef.current.rotation.x = seated ? -Math.PI / 2 : Math.sin(step) * 0.52 * walkAmount;
     }
@@ -1103,6 +1394,69 @@ function StudentCharacter({
         <group ref={forearmRef} position={[0, -0.24, 0]}>
           <mesh geometry={assets.forearmGeo} material={shirtMaterial} position={[0, -0.115, 0]} castShadow />
           <group ref={handRef} position={[0, -0.23, 0.01]}>
+            {!isLeft && (activity === 'phone' || activity === 'play') && (
+              <mesh position={[0,0,.08]}><boxGeometry args={[.13,.21,.025]}/><meshStandardMaterial color="#293950" emissive="#193e53"/></mesh>
+            )}
+            {!isLeft && activity === 'read' && (
+              <group position={[-0.085, 0.045, 0.075]} rotation={[-0.36, 0, 0]}>
+                {/* Cloth hardcover binding */}
+                <mesh castShadow>
+                  <boxGeometry args={[0.31, 0.018, 0.21]} />
+                  <meshStandardMaterial color="#0f766e" roughness={0.62} />
+                </mesh>
+                {/* Left arched page block */}
+                <mesh position={[-0.075, 0.016, 0]} rotation={[0, 0, 0.14]} castShadow>
+                  <boxGeometry args={[0.14, 0.018, 0.19]} />
+                  <meshStandardMaterial color="#fffbeb" roughness={0.86} />
+                </mesh>
+                {/* Right arched page block */}
+                <mesh position={[0.075, 0.016, 0]} rotation={[0, 0, -0.14]} castShadow>
+                  <boxGeometry args={[0.14, 0.018, 0.19]} />
+                  <meshStandardMaterial color="#fef9c3" roughness={0.86} />
+                </mesh>
+                {/* Printed text ink lines */}
+                {[-0.05, 0, 0.05].map((lz) => (
+                  <group key={lz}>
+                    <mesh position={[-0.075, 0.027, lz]} rotation={[0, 0, 0.14]}>
+                      <boxGeometry args={[0.095, 0.003, 0.012]} />
+                      <meshStandardMaterial color="#475569" roughness={0.9} />
+                    </mesh>
+                    <mesh position={[0.075, 0.027, lz]} rotation={[0, 0, -0.14]}>
+                      <boxGeometry args={[0.095, 0.003, 0.012]} />
+                      <meshStandardMaterial color="#475569" roughness={0.9} />
+                    </mesh>
+                  </group>
+                ))}
+              </group>
+            )}
+            {!isLeft && activity === 'eat' && (() => {
+              const eatStyle = resolveFoodConfig(food).eatingStyle;
+              if (eatStyle === 'utensil') {
+                return (
+                  <group ref={heldUtensilRef} position={[0, 0.012, 0.082]}>
+                    <mesh position={[0, 0.01, -0.02]} rotation={[1.3, 0, 0]}>
+                      <cylinderGeometry args={[0.005, 0.005, 0.13, 6]} />
+                      <meshStandardMaterial color="#cbd5e1" metalness={0.5} roughness={0.3} />
+                    </mesh>
+                    <group ref={heldFoodRef} position={[0, 0.026, 0.036]}>
+                      <FoodMesh food={food} scale={0.62} partMode="bite" />
+                    </group>
+                  </group>
+                );
+              }
+              if (eatStyle === 'sip') {
+                return (
+                  <group ref={heldFoodRef} position={[0, 0.065, 0.03]} rotation={[Math.PI / 2, 0, 0]}>
+                    <FoodMesh food={food} scale={1.15} foodAt={foodAt} animateLiquid />
+                  </group>
+                );
+              }
+              return (
+                <group ref={heldFoodRef} position={[0, 0.012, 0.082]}>
+                  <FoodMesh food={food} scale={1.08} partMode="bite" />
+                </group>
+              );
+            })()}
             <mesh geometry={assets.palmGeo} material={skinMaterial} position={[0, 0, 0.03]} castShadow />
             {[-0.027, -0.009, 0.009, 0.027].map((x, index) => (
               <mesh
@@ -1207,7 +1561,7 @@ function StudentCharacter({
 
   return (
     <group>
-      <group position={[0, seatedOffsetY, seatedOffsetZ]} rotation={[seatedLeanX, 0, 0]}>
+      <group ref={torsoRef} position={[0, seatedOffsetY, seatedOffsetZ]} rotation={[seatedLeanX, 0, 0]}>
         <mesh ref={bodyRef} geometry={assets.torsoGeo} material={shirtMaterial} position={[0, localBodyY, 0]} castShadow />
         <mesh geometry={assets.neckGeo} material={skinMaterial} position={[0, localNeckY, 0]} castShadow />
 
@@ -1303,9 +1657,10 @@ function StudentCharacter({
           <mesh geometry={assets.earGeo} material={skinMaterial} position={[0.155, -0.01, 0]} />
 
           {/* Eyes */}
-          {[-0.052, 0.052].map((x) => (
+          {[-0.052, 0.052].map((x, idx) => (
             <group
               key={x}
+              ref={idx === 0 ? leftEyeRef : rightEyeRef}
               position={[x, 0.012, 0.146]}
               scale={[baseEyeScaleX, baseEyeScaleY * moodEyeScaleY, 1]}
             >
@@ -1360,6 +1715,7 @@ function StudentCharacter({
           {/* Expressive Mouth */}
           <group position={[0, -0.064, 0.146]}>
             <mesh
+              ref={mouthMeshRef}
               geometry={assets.mouthGeo}
               material={expression === 'excited' ? assets.excitedMouthMat : assets.mouthMat}
               scale={
@@ -1718,6 +2074,7 @@ function Walls({ roomBounds, assets }: { roomBounds: RoomBounds; assets: SharedL
 function LibraryEntrance({
   playerPositionRef,
   isLocalSeatedRef,
+  isDoorOpen,
   remoteStandingAvatarsRef,
   remoteVisualPositionsRef,
   roomBounds,
@@ -1725,6 +2082,7 @@ function LibraryEntrance({
 }: {
   playerPositionRef: MutableRefObject<THREE.Vector3>;
   isLocalSeatedRef: MutableRefObject<boolean>;
+  isDoorOpen: boolean;
   remoteStandingAvatarsRef: MutableRefObject<RemoteAvatarState[]>;
   remoteVisualPositionsRef: MutableRefObject<Map<string, { x: number; z: number }>>;
   roomBounds: RoomBounds;
@@ -1732,34 +2090,40 @@ function LibraryEntrance({
 }) {
   const leftDoorRef = useRef<THREE.Group>(null);
   const rightDoorRef = useRef<THREE.Group>(null);
-  const openAmountRef = useRef(0);
+  const openAmountRef = useRef(isDoorOpen ? 1 : 0);
+  const isDoorOpenRef = useRef(isDoorOpen);
+  isDoorOpenRef.current = isDoorOpen;
 
   useFrame((_, delta) => {
     const px = playerPositionRef.current.x;
     const pz = playerPositionRef.current.z;
-    let someoneNearDoor =
-      !isLocalSeatedRef.current && isPointNearEntranceDoor(px, pz, roomBounds);
+    const crossingPorch = (x: number, z: number) =>
+      Math.abs(x) <= ENTRANCE_DOOR_HALF_WIDTH + 0.35 && z < roomBounds.minZ;
 
-    if (!someoneNearDoor) {
+    let shouldOpen =
+      isDoorOpenRef.current || (!isLocalSeatedRef.current && crossingPorch(px, pz));
+
+    if (!shouldOpen) {
       const avatars = remoteStandingAvatarsRef.current;
       for (let i = 0; i < avatars.length; i++) {
-        if (isPointNearEntranceDoor(avatars[i].x, avatars[i].z, roomBounds)) {
-          someoneNearDoor = true;
+        const av = avatars[i];
+        if (av.doorOpen || crossingPorch(av.x, av.z)) {
+          shouldOpen = true;
           break;
         }
       }
     }
 
-    if (!someoneNearDoor) {
+    if (!shouldOpen) {
       for (const pos of remoteVisualPositionsRef.current.values()) {
-        if (isPointNearEntranceDoor(pos.x, pos.z, roomBounds)) {
-          someoneNearDoor = true;
+        if (crossingPorch(pos.x, pos.z)) {
+          shouldOpen = true;
           break;
         }
       }
     }
 
-    const targetOpen = someoneNearDoor ? 1 : 0;
+    const targetOpen = shouldOpen ? 1 : 0;
     const rate = targetOpen > openAmountRef.current ? 10 : 7;
     const alpha = 1 - Math.exp(-rate * Math.min(delta, 0.05));
     openAmountRef.current += (targetOpen - openAmountRef.current) * alpha;
@@ -1771,6 +2135,11 @@ function LibraryEntrance({
   const doorZ = roomBounds.minZ;
   const porchDepth = Math.abs(doorZ - ENTRANCE_PORCH_MIN_Z);
   const porchCenterZ = (doorZ + ENTRANCE_PORCH_MIN_Z) / 2;
+  const exteriorSteps = [
+    { z: -6.93, y: -0.22 },
+    { z: -7.4, y: -0.44 },
+    { z: -7.87, y: -0.66 },
+  ];
 
   return (
     <group>
@@ -1778,6 +2147,71 @@ function LibraryEntrance({
       <mesh position={[0, -0.01, porchCenterZ]} material={assets.floorWoodMat} receiveShadow>
         <boxGeometry args={[ENTRANCE_PORCH_HALF_WIDTH * 2, 0.06, porchDepth]} />
       </mesh>
+      {/* 3-step limestone staircase descending outside onto Central Plaza */}
+      {exteriorSteps.map((step, i) => (
+        <mesh key={i} position={[0, step.y - 0.11, step.z]} receiveShadow castShadow>
+          <boxGeometry args={[ENTRANCE_PORCH_HALF_WIDTH * 2 - 0.08, 0.22, 0.5]} />
+          <meshStandardMaterial color={i % 2 === 0 ? '#dfd6c7' : '#d2c8b6'} roughness={0.86} />
+        </mesh>
+      ))}
+      {/* Staircase flanking cheek curbs & railings */}
+      {[-ENTRANCE_PORCH_HALF_WIDTH + 0.08, ENTRANCE_PORCH_HALF_WIDTH - 0.08].map((rx) => (
+        <group key={rx}>
+          <mesh position={[rx, 0.14, -7.35]} rotation={[0.42, 0, 0]} material={assets.woodDarkMat} castShadow>
+            <boxGeometry args={[0.1, 0.08, 1.56]} />
+          </mesh>
+          <mesh position={[rx, -0.35, -8.02]} material={assets.woodDarkMat} castShadow>
+            <boxGeometry args={[0.12, 0.72, 0.12]} />
+          </mesh>
+        </group>
+      ))}
+      {/* Sunlit exterior Central Plaza courtyard apron visible through the open double doors */}
+      <group position={[0, -0.68, -11.4]}>
+        {/* Courtyard lawn base */}
+        <mesh rotation={[-Math.PI / 2, 0, 0]} position={[0, -0.02, 0]} receiveShadow>
+          <planeGeometry args={[26, 11]} />
+          <meshStandardMaterial color="#8ec654" roughness={0.94} />
+        </mesh>
+        {/* Flagstone plaza walkway connecting straight down from the exterior stairs */}
+        <mesh rotation={[-Math.PI / 2, 0, 0]} position={[0, 0.005, 0]} receiveShadow>
+          <planeGeometry args={[4.4, 9.6]} />
+          <meshStandardMaterial color="#dfd4c3" roughness={0.88} />
+        </mesh>
+        {/* Decorative hedges & lamps flanking the walkway outside */}
+        {[-3.1, 3.1].map((lx) => (
+          <group key={lx} position={[lx, 0, 1.4]}>
+            <mesh position={[0, 0.28, 0]} castShadow>
+              <boxGeometry args={[1.4, 0.56, 0.9]} />
+              <meshStandardMaterial color="#4e8a3e" roughness={0.92} />
+            </mesh>
+            <mesh position={[0, 1.3, -1.6]} material={assets.woodDarkMat} castShadow>
+              <cylinderGeometry args={[0.07, 0.1, 2.6, 8]} />
+            </mesh>
+            <mesh position={[0, 2.68, -1.6]} material={assets.lampBulbMat}>
+              <sphereGeometry args={[0.2, 10, 8]} />
+            </mesh>
+          </group>
+        ))}
+        {/* Outdoor campus wooden bench along the sunlit courtyard */}
+        <group position={[0, 0, -2.9]}>
+          <mesh position={[0, 0.42, 0]} material={assets.woodMidMat} castShadow>
+            <boxGeometry args={[2.1, 0.08, 0.52]} />
+          </mesh>
+          <mesh position={[0, 0.72, -0.22]} material={assets.woodMidMat} castShadow>
+            <boxGeometry args={[2.1, 0.42, 0.07]} />
+          </mesh>
+          {[-0.82, 0.82].map((bx) => (
+            <mesh key={bx} position={[bx, 0.21, 0]} material={assets.woodDarkMat}>
+              <boxGeometry args={[0.12, 0.42, 0.44]} />
+            </mesh>
+          ))}
+        </group>
+        {/* Bright daytime sky backdrop outside the open entrance */}
+        <mesh position={[0, 3.6, -5.2]}>
+          <planeGeometry args={[26, 9]} />
+          <meshBasicMaterial color="#cde7fb" />
+        </mesh>
+      </group>
       {/* Welcome mat across threshold */}
       <mesh position={[0, 0.025, doorZ + 0.35]} receiveShadow>
         <boxGeometry args={[1.65, 0.015, 0.65]} />
@@ -1850,22 +2284,27 @@ function LibraryEntrance({
         </mesh>
       </group>
 
-      {/* Clear Entrance Signage inside and outside */}
-      <SpriteLabel
-        position={[0, 3.22, doorZ + 0.16]}
+      {/* Fixed 3D wall-mounted entrance plaques so rotating the camera never cuts the text */}
+      <FacadeSignboard
+        position={[0, 3.22, doorZ + 0.19]}
         text="STUDYHUB • QUIET READING ROOM"
-        width={2.9}
-        height={0.34}
+        width={2.95}
+        height={0.36}
+        background="#FFFBF2"
+        border="#C49A62"
         color="#5C3D24"
-        fontSize={34}
+        fontSize={54}
       />
-      <SpriteLabel
-        position={[0, 3.35, ENTRANCE_PORCH_MIN_Z + 0.15]}
+      <FacadeSignboard
+        position={[0, 3.32, ENTRANCE_PORCH_MIN_Z + 0.2]}
         text="LIBRARY ENTRANCE"
-        width={2.1}
-        height={0.32}
+        width={2.25}
+        height={0.34}
+        background="#ECFDF5"
+        border="#059669"
         color="#065F46"
-        fontSize={36}
+        doubleSided
+        fontSize={60}
       />
     </group>
   );
@@ -2001,62 +2440,53 @@ function CeilingLamp({ position, assets }: { position: [number, number, number];
 function ThirdPersonCamera({
   playerPositionRef,
   cameraYawRef,
-  targetCameraYawRef,
-  targetCameraDistanceRef,
-  targetCameraPitchRef,
+  cameraTargetRef,
   maxZoomOut,
   selectedDesk,
   deskPositions,
   roomBounds,
+  onCameraStateChange,
 }: {
   playerPositionRef: MutableRefObject<THREE.Vector3>;
   cameraYawRef: MutableRefObject<number>;
-  targetCameraYawRef: MutableRefObject<number>;
-  targetCameraDistanceRef: MutableRefObject<number>;
-  targetCameraPitchRef: MutableRefObject<number>;
+  cameraTargetRef: MutableRefObject<CameraViewState>;
   maxZoomOut: number;
   selectedDesk: number | null;
   deskPositions: Array<[number, number, number]>;
   roomBounds: RoomBounds;
+  onCameraStateChange?: (state: CameraViewState) => void;
 }) {
-  const { camera } = useThree();
-  const focusRef = useRef(new THREE.Vector3(0, 1.24, 0.2));
-  const desiredCameraRef = useRef(new THREE.Vector3(0, 2.01, 3.34));
-  const smoothPitchRef = useRef(targetCameraPitchRef.current);
-  const smoothDistRef = useRef(targetCameraDistanceRef.current);
-
-  useFrame((_, delta) => {
-    const dt = Math.min(delta, 0.05);
-    const orbitAlpha = 1 - Math.exp(-18 * dt);
-    const followAlpha = 1 - Math.exp(-9 * dt);
-
-    cameraYawRef.current +=
-      shortestAngleDelta(cameraYawRef.current, targetCameraYawRef.current) * orbitAlpha;
-    smoothPitchRef.current +=
-      (targetCameraPitchRef.current - smoothPitchRef.current) * orbitAlpha;
-    const clampedTargetDist = THREE.MathUtils.clamp(targetCameraDistanceRef.current, 0.65, maxZoomOut);
-    smoothDistRef.current += (clampedTargetDist - smoothDistRef.current) * orbitAlpha;
-
+  const obstacles = useMemo(() => getLibraryCameraObstacles(roomBounds), [roomBounds]);
+  const resolveBounds = useCallback(
+    (focus: { x: number; y: number; z: number }) => getLibraryCameraBounds(focus, roomBounds),
+    [roomBounds]
+  );
+  const focusPoint = useCallback(() => {
     const seatedDesk = selectedDesk === null ? null : deskPositions[selectedDesk];
-    const focus = seatedDesk
-      ? new THREE.Vector3(seatedDesk[0], 1.46, seatedDesk[2] + CHAIR_Z_OFFSET + 0.3)
-      : new THREE.Vector3(playerPositionRef.current.x, 1.24, playerPositionRef.current.z);
+    const px = playerPositionRef.current.x;
+    const pz = playerPositionRef.current.z;
+    const stairElev = getLibraryEntranceElevation(px, pz);
+    return seatedDesk
+      ? { x: seatedDesk[0], y: 1.14, z: seatedDesk[2] + CHAIR_Z_OFFSET + 0.34 }
+      : { x: px, y: 1.24 + stairElev, z: pz };
+  }, [deskPositions, playerPositionRef, selectedDesk]);
 
-    focusRef.current.lerp(focus, followAlpha);
-
-    const resolved = resolveThirdPersonCameraPosition(
-      focusRef.current,
-      cameraYawRef.current,
-      smoothPitchRef.current,
-      smoothDistRef.current,
-      roomBounds
-    );
-    desiredCameraRef.current.set(resolved.x, resolved.y, resolved.z);
-    camera.position.lerp(desiredCameraRef.current, followAlpha);
-    camera.lookAt(focusRef.current);
-  });
-
-  return null;
+  return (
+    <SharedThirdPersonCamera
+      focusPoint={focusPoint}
+      targetRef={cameraTargetRef}
+      currentYawRef={cameraYawRef}
+      bounds={resolveBounds}
+      obstacles={obstacles}
+      minPitch={0.04}
+      maxPitch={1.15}
+      minDistance={0.65}
+      maxDistance={maxZoomOut}
+      obstaclePadding={0.22}
+      steps={12}
+      onCameraStateChange={onCameraStateChange}
+    />
+  );
 }
 
 function PlayerCharacter({
@@ -2065,13 +2495,18 @@ function PlayerCharacter({
   playerRotationRef,
   cameraYawRef,
   occupiedDeskIndices,
+  isDoorOpen,
+  remoteDoorOpen,
   onNearbyDesk,
+  onNearEntranceChange,
+  onAutoOpenDoor,
   onPlayerMove,
   deskPositions,
   roomBounds,
   avatarColor,
   avatarAppearance,
   displayName,
+  durationText,
   assets,
 }: {
   movementRef: MutableRefObject<MovementInput>;
@@ -2079,25 +2514,40 @@ function PlayerCharacter({
   playerRotationRef: MutableRefObject<number>;
   cameraYawRef: MutableRefObject<number>;
   occupiedDeskIndices: ReadonlySet<number>;
+  isDoorOpen: boolean;
+  remoteDoorOpen: boolean;
   onNearbyDesk: (deskIndex: number | null) => void;
+  onNearEntranceChange?: (near: boolean) => void;
+  onAutoOpenDoor?: () => void;
   onPlayerMove?: (x: number, z: number, rotationY: number, isMoving: boolean) => void;
   deskPositions: Array<[number, number, number]>;
   roomBounds: RoomBounds;
   avatarColor: string;
   avatarAppearance?: CharacterAppearance;
   displayName: string;
+  durationText?: string;
   assets: SharedLibraryAssets;
 }) {
   const groupRef = useRef<THREE.Group>(null);
   const velocityRef = useRef({ x: 0, z: 0 });
   const lastNearbyRef = useRef<number | null>(null);
+  const lastNearEntranceRef = useRef(false);
+  const autoOpenedDoorZoneRef = useRef(false);
   const wasMovingRef = useRef(false);
   const occupiedRef = useRef(occupiedDeskIndices);
   const callbackRef = useRef(onNearbyDesk);
+  const entranceCallbackRef = useRef(onNearEntranceChange);
+  const autoOpenCallbackRef = useRef(onAutoOpenDoor);
   const moveCallbackRef = useRef(onPlayerMove);
+  const isDoorOpenRef = useRef(isDoorOpen);
+  const remoteDoorOpenRef = useRef(remoteDoorOpen);
   occupiedRef.current = occupiedDeskIndices;
   callbackRef.current = onNearbyDesk;
+  entranceCallbackRef.current = onNearEntranceChange;
+  autoOpenCallbackRef.current = onAutoOpenDoor;
   moveCallbackRef.current = onPlayerMove;
+  isDoorOpenRef.current = isDoorOpen;
+  remoteDoorOpenRef.current = remoteDoorOpen;
 
   useFrame((_, delta) => {
     const dt = Math.min(delta, 0.05);
@@ -2116,14 +2566,15 @@ function PlayerCharacter({
     let targetVx = 0;
     let targetVz = 0;
     if (combined.intensity > 0) {
-      const yaw = cameraYawRef.current;
-      const worldX = combined.strafe * Math.cos(yaw) - combined.forward * Math.sin(yaw);
-      const worldZ = -combined.strafe * Math.sin(yaw) - combined.forward * Math.cos(yaw);
+      const { worldX, worldZ, characterYaw } = computeCameraRelativeMovement({
+        strafe: combined.strafe,
+        forward: combined.forward,
+        cameraYaw: cameraYawRef.current,
+      });
       targetVx = worldX * maxSpeed;
       targetVz = worldZ * maxSpeed;
 
-      const targetYaw = Math.atan2(worldX, worldZ);
-      const diff = shortestAngleDelta(playerRotationRef.current, targetYaw);
+      const diff = shortestAngleDelta(playerRotationRef.current, characterYaw);
       playerRotationRef.current += diff * Math.min(1, dt * 15);
     }
 
@@ -2150,21 +2601,66 @@ function PlayerCharacter({
       );
       const nextZ = THREE.MathUtils.clamp(
         playerPositionRef.current.z + velocityRef.current.z * dt,
-        ENTRANCE_PORCH_MIN_Z + 0.35,
+        ENTRANCE_STAIRS_MIN_Z + 0.35,
         roomBounds.walkMaxZ
       );
 
-      if (!isBlockedPlayerPosition(nextX, playerPositionRef.current.z, deskPositions, roomBounds)) {
+      const enteringDoorZone =
+        Math.abs(nextX) <= ENTRANCE_DOOR_HALF_WIDTH + 0.35 &&
+        velocityRef.current.z < -0.05 &&
+        (nextZ <= roomBounds.minZ + 0.85 || (!isDoorOpenRef.current && nextZ <= roomBounds.minZ + 0.55));
+      if (
+        enteringDoorZone &&
+        (!autoOpenedDoorZoneRef.current || (!isDoorOpenRef.current && nextZ <= roomBounds.minZ + 0.55))
+      ) {
+        autoOpenedDoorZoneRef.current = true;
+        if (!isDoorOpenRef.current) {
+          isDoorOpenRef.current = true;
+          autoOpenCallbackRef.current?.();
+        }
+      } else if (nextZ > roomBounds.minZ + 1.35) {
+        autoOpenedDoorZoneRef.current = false;
+      }
+
+      const doorAllowExit = isDoorOpenRef.current || remoteDoorOpenRef.current;
+
+      if (
+        !isBlockedPlayerPosition(
+          nextX,
+          playerPositionRef.current.z,
+          deskPositions,
+          roomBounds,
+          doorAllowExit
+        )
+      ) {
         playerPositionRef.current.x = nextX;
       } else {
         velocityRef.current.x = 0;
       }
-      if (!isBlockedPlayerPosition(playerPositionRef.current.x, nextZ, deskPositions, roomBounds)) {
+      if (
+        !isBlockedPlayerPosition(
+          playerPositionRef.current.x,
+          nextZ,
+          deskPositions,
+          roomBounds,
+          doorAllowExit
+        )
+      ) {
         playerPositionRef.current.z = nextZ;
       } else {
         velocityRef.current.z = 0;
       }
     }
+
+    const targetElevation = getLibraryEntranceElevation(
+      playerPositionRef.current.x,
+      playerPositionRef.current.z
+    );
+    const nextY =
+      playerPositionRef.current.y +
+      (targetElevation - playerPositionRef.current.y) * Math.min(1, dt * 18);
+    playerPositionRef.current.y =
+      Math.abs(targetElevation - nextY) < 0.004 ? targetElevation : nextY;
 
     if (groupRef.current) {
       groupRef.current.position.copy(playerPositionRef.current);
@@ -2180,6 +2676,16 @@ function PlayerCharacter({
       );
     }
     wasMovingRef.current = isMoving;
+
+    const nearDoor = isPointNearEntranceDoor(
+      playerPositionRef.current.x,
+      playerPositionRef.current.z,
+      roomBounds
+    );
+    if (lastNearEntranceRef.current !== nearDoor) {
+      lastNearEntranceRef.current = nearDoor;
+      entranceCallbackRef.current?.(nearDoor);
+    }
 
     // Detect nearest available desk from ANY side (front, back, left, or right)
     const nearestDesk = findNearestReachableDesk(
@@ -2198,7 +2704,7 @@ function PlayerCharacter({
   });
 
   return (
-    <group ref={groupRef} rotation={[0, Math.PI, 0]}>
+    <group ref={groupRef} rotation={[0, 0, 0]}>
       <StudentCharacter
         color={avatarColor}
         appearance={avatarAppearance}
@@ -2207,12 +2713,12 @@ function PlayerCharacter({
         assets={assets}
       />
       <SpriteLabel
-        position={[0, 1.84, 0]}
-        text={`${displayName} (You)`}
-        width={0.78}
-        height={0.18}
+        position={[0, durationText ? 1.92 : 1.84, 0]}
+        text={durationText ? `${displayName} (You)\nTimer ${durationText}` : `${displayName} (You)`}
+        width={durationText ? 0.96 : 0.78}
+        height={durationText ? 0.28 : 0.18}
         color="#173B32"
-        fontSize={32}
+        fontSize={durationText ? 29 : 32}
       />
     </group>
   );
@@ -2231,7 +2737,11 @@ function RemotePlayerCharacter({
   const remoteMovingRef = useRef(avatar.isMoving);
   const initialTransform = useMemo(
     () => ({
-      position: [avatar.x, 0, avatar.z] as [number, number, number],
+      position: [avatar.x, getLibraryEntranceElevation(avatar.x, avatar.z), avatar.z] as [
+        number,
+        number,
+        number,
+      ],
       rotation: [0, avatar.rotationY, 0] as [number, number, number],
     }),
     // Only seed the mount-time group transform so subsequent R3F renders never
@@ -2254,7 +2764,11 @@ function RemotePlayerCharacter({
 
   useLayoutEffect(() => {
     if (!groupRef.current) return;
-    groupRef.current.position.set(initialTransform.position[0], 0, initialTransform.position[2]);
+    groupRef.current.position.set(
+      initialTransform.position[0],
+      initialTransform.position[1],
+      initialTransform.position[2]
+    );
     groupRef.current.rotation.y = initialTransform.rotation[1];
   }, [initialTransform]);
 
@@ -2284,6 +2798,8 @@ function RemotePlayerCharacter({
       cur.x += dx * alpha;
       cur.z += dz * alpha;
     }
+    const targetY = getLibraryEntranceElevation(cur.x, cur.z);
+    cur.y += (targetY - cur.y) * Math.min(1, delta * 18);
 
     const tracked = visualPositionsRef.current.get(avatar.userId);
     if (tracked) {
@@ -2402,12 +2918,14 @@ const LibraryScene = memo(function LibraryScene({
   playerPositionRef,
   playerRotationRef,
   cameraYawRef,
-  targetCameraYawRef,
-  targetCameraDistanceRef,
-  targetCameraPitchRef,
+  cameraTargetRef,
   maxZoomOut,
+  onCameraStateChange,
   selectedDesk,
+  isDoorOpen,
   onNearbyDesk,
+  onNearEntranceChange,
+  onAutoOpenDoor,
   onPlayerMove,
   showPlayer,
   deskPositions,
@@ -2415,6 +2933,7 @@ const LibraryScene = memo(function LibraryScene({
   playerColor,
   playerAppearance,
   playerName,
+  playerDurationText,
   stageRef,
   isFullscreen,
   communityActiveCount,
@@ -2433,12 +2952,14 @@ const LibraryScene = memo(function LibraryScene({
   playerPositionRef: MutableRefObject<THREE.Vector3>;
   playerRotationRef: MutableRefObject<number>;
   cameraYawRef: MutableRefObject<number>;
-  targetCameraYawRef: MutableRefObject<number>;
-  targetCameraDistanceRef: MutableRefObject<number>;
-  targetCameraPitchRef: MutableRefObject<number>;
+  cameraTargetRef: MutableRefObject<CameraViewState>;
   maxZoomOut: number;
+  onCameraStateChange?: (state: CameraViewState) => void;
   selectedDesk: number | null;
+  isDoorOpen: boolean;
   onNearbyDesk: (deskIndex: number | null) => void;
+  onNearEntranceChange?: (near: boolean) => void;
+  onAutoOpenDoor?: () => void;
   onPlayerMove: (x: number, z: number, rotationY: number, isMoving: boolean) => void;
   showPlayer: boolean;
   deskPositions: Array<[number, number, number]>;
@@ -2446,6 +2967,7 @@ const LibraryScene = memo(function LibraryScene({
   playerColor: string;
   playerAppearance?: CharacterAppearance;
   playerName: string;
+  playerDurationText?: string;
   stageRef: MutableRefObject<HTMLDivElement | null>;
   isFullscreen: boolean;
   communityActiveCount: number;
@@ -2466,6 +2988,7 @@ const LibraryScene = memo(function LibraryScene({
   const remoteStandingAvatarsRef = useRef<RemoteAvatarState[]>(remoteStandingAvatars);
   remoteStandingAvatarsRef.current = remoteStandingAvatars;
   const remoteVisualPositionsRef = useRef(new Map<string, { x: number; z: number }>());
+  const remoteDoorOpen = remoteStandingAvatars.some((avatar) => Boolean(avatar.doorOpen));
 
   const shadowMapSize = isTouchDevice ? 1024 : 2048;
 
@@ -2512,6 +3035,7 @@ const LibraryScene = memo(function LibraryScene({
       <LibraryEntrance
         playerPositionRef={playerPositionRef}
         isLocalSeatedRef={isLocalSeatedRef}
+        isDoorOpen={isDoorOpen}
         remoteStandingAvatarsRef={remoteStandingAvatarsRef}
         remoteVisualPositionsRef={remoteVisualPositionsRef}
         roomBounds={roomBounds}
@@ -2612,13 +3136,18 @@ const LibraryScene = memo(function LibraryScene({
           playerRotationRef={playerRotationRef}
           cameraYawRef={cameraYawRef}
           occupiedDeskIndices={occupiedIndices}
+          isDoorOpen={isDoorOpen}
+          remoteDoorOpen={remoteDoorOpen}
           onNearbyDesk={onNearbyDesk}
+          onNearEntranceChange={onNearEntranceChange}
+          onAutoOpenDoor={onAutoOpenDoor}
           onPlayerMove={onPlayerMove}
           deskPositions={deskPositions}
           roomBounds={roomBounds}
           avatarColor={playerColor}
           avatarAppearance={playerAppearance}
           displayName={playerName}
+          durationText={playerDurationText}
           assets={assets}
         />
       )}
@@ -2626,13 +3155,12 @@ const LibraryScene = memo(function LibraryScene({
       <ThirdPersonCamera
         playerPositionRef={playerPositionRef}
         cameraYawRef={cameraYawRef}
-        targetCameraYawRef={targetCameraYawRef}
-        targetCameraDistanceRef={targetCameraDistanceRef}
-        targetCameraPitchRef={targetCameraPitchRef}
+        cameraTargetRef={cameraTargetRef}
         maxZoomOut={maxZoomOut}
         selectedDesk={selectedDesk}
         deskPositions={deskPositions}
         roomBounds={roomBounds}
+        onCameraStateChange={onCameraStateChange}
       />
     </>
   );
@@ -2640,10 +3168,16 @@ const LibraryScene = memo(function LibraryScene({
 
 export default function Library3D({
   onExitToApp,
+  onCampus,
   isActive = true,
+  initialCameraState,
+  onCameraStateChange,
 }: {
+  onCampus?: () => void;
   onExitToApp?: () => void;
   isActive?: boolean;
+  initialCameraState?: CameraViewState;
+  onCameraStateChange?: (state: CameraViewState) => void;
 }) {
   const {
     currentSession,
@@ -2706,6 +3240,9 @@ export default function Library3D({
   const [selectedDesk, setSelectedDesk] = useState<number | null>(null);
   const [deskStudyMode, setDeskStudyMode] = useState<StudyMode>('book');
   const [nearbyDesk, setNearbyDesk] = useState<number | null>(null);
+  const [isDoorOpen, setIsDoorOpen] = useState(() => Boolean(onCampus));
+  const [nearEntranceDoor, setNearEntranceDoor] = useState(false);
+  const entryDoorAutoCloseRef = useRef(Boolean(onCampus));
   const [isSprinting, setIsSprinting] = useState(false);
   const [showDemoPreview, setShowDemoPreview] = useState(false);
   const [demoStartedAt, setDemoStartedAt] = useState<number | null>(null);
@@ -2729,10 +3266,7 @@ export default function Library3D({
   const [showHudOverlay, setShowHudOverlay] = useState(() => {
     return localStorage.getItem('studyhub_hud_visible') !== 'false';
   });
-  const [cameraSensitivity, setCameraSensitivity] = useState(() => {
-    const saved = Number(localStorage.getItem('studyhub_cam_sens'));
-    return Number.isFinite(saved) && saved >= 0.4 && saved <= 2.0 ? saved : 1.0;
-  });
+  const [cameraSensitivity, setCameraSensitivity] = useState(() => loadCameraSensitivity());
   const [maxZoomOut, setMaxZoomOut] = useState(() => {
     const saved = Number(localStorage.getItem('studyhub_cam_maxzoom'));
     return Number.isFinite(saved) && saved >= 4.5 && saved <= 10.0 ? saved : 8.0;
@@ -2743,6 +3277,11 @@ export default function Library3D({
   const presenceRef = useRef<LibraryPresenceClient | null>(null);
   const pendingReservationDeskRef = useRef<number | null>(null);
   const leavingDeskRef = useRef<number | null>(null);
+  const seatIntentSeqRef = useRef(0);
+  const onCampusRef = useRef(onCampus);
+  onCampusRef.current = onCampus;
+  const enteredAtRef = useRef(Date.now());
+  const suppressInitialCampusSeatRef = useRef(Boolean(onCampus));
   const selectedDeskRef = useRef<number | null>(selectedDesk);
   selectedDeskRef.current = selectedDesk;
   const deskStudyModeRef = useRef<StudyMode>(deskStudyMode);
@@ -2754,18 +3293,31 @@ export default function Library3D({
     sprint: false,
     intensity: 0,
   });
-  const playerPositionRef = useRef(new THREE.Vector3(0, 0, 0.2));
-  const playerRotationRef = useRef(Math.PI);
-  const cameraYawRef = useRef(0);
-  const targetCameraYawRef = useRef(0);
-  const targetCameraDistanceRef = useRef(3.25);
-  const targetCameraPitchRef = useRef(0.24);
-  const viewPointersRef = useRef(new Map<number, { x: number; y: number }>());
-  const pinchDistanceRef = useRef<number | null>(null);
-  const pointerDownOriginRef = useRef<{ x: number; y: number } | null>(null);
-  const dragExceededThresholdRef = useRef(false);
+  const playerPositionRef = useRef(
+    new THREE.Vector3(...(onCampus ? LIBRARY_CAMPUS_ENTRY_POS : ([0, 0, 0.2] as const)))
+  );
+  const playerRotationRef = useRef(0);
+  const cameraYawRef = useRef(initialCameraState?.yaw ?? Math.PI);
+  const cameraTargetRef = useRef<CameraViewState>({
+    yaw: initialCameraState?.yaw ?? Math.PI,
+    pitch: initialCameraState ? THREE.MathUtils.clamp(initialCameraState.pitch, 0.04, 1.15) : 0.24,
+    distance: initialCameraState
+      ? THREE.MathUtils.clamp(initialCameraState.distance, 0.65, maxZoomOut)
+      : 3.1,
+  });
+  const cameraControls = useThirdPersonCameraControls({
+    stageRef,
+    targetRef: cameraTargetRef,
+    sensitivity: cameraSensitivity,
+    minPitch: 0.04,
+    maxPitch: 1.15,
+    minDistance: 0.65,
+    maxDistance: maxZoomOut,
+    enabled: isActive && !hasWebGLError && !profile?.disable3D,
+  });
   const contextCleanupRef = useRef<(() => void) | null>(null);
   const contextLostTimerRef = useRef<number | null>(null);
+  const doorExitTimerRef = useRef<number | null>(null);
   const contextRecoveryAttemptsRef = useRef(0);
   const wasActiveTabRef = useRef(isActive);
   const prevAuthUserIdRef = useRef<string | null | undefined>(undefined);
@@ -2775,6 +3327,19 @@ export default function Library3D({
   const isRealtimeEligible = Boolean(
     isSupabaseConfigured && user && (profile?.leaderboardOptIn ?? true)
   );
+
+  useEffect(() => {
+    if (!isDoorOpen) {
+      entryDoorAutoCloseRef.current = false;
+      return;
+    }
+    const delayMs = entryDoorAutoCloseRef.current ? 2_400 : 18_000;
+    const id = window.setTimeout(() => {
+      entryDoorAutoCloseRef.current = false;
+      setIsDoorOpen(false);
+    }, delayMs);
+    return () => window.clearTimeout(id);
+  }, [isDoorOpen]);
 
   useEffect(() => {
     movementRef.current.sprint = isSprinting;
@@ -2789,13 +3354,13 @@ export default function Library3D({
   }, [showHudOverlay]);
 
   useEffect(() => {
-    localStorage.setItem('studyhub_cam_sens', String(cameraSensitivity));
+    saveCameraSensitivity(cameraSensitivity);
   }, [cameraSensitivity]);
 
   useEffect(() => {
     localStorage.setItem('studyhub_cam_maxzoom', String(maxZoomOut));
-    targetCameraDistanceRef.current = THREE.MathUtils.clamp(
-      targetCameraDistanceRef.current,
+    cameraTargetRef.current.distance = THREE.MathUtils.clamp(
+      cameraTargetRef.current.distance,
       0.65,
       maxZoomOut
     );
@@ -2817,8 +3382,7 @@ export default function Library3D({
       movementRef.current.joystick = { x: 0, y: 0, magnitude: 0 };
       movementRef.current.sprint = false;
       movementRef.current.intensity = 0;
-      viewPointersRef.current.clear();
-      pinchDistanceRef.current = null;
+      cameraControls.clearPointers();
       setIsSprinting(false);
     };
 
@@ -2978,10 +3542,15 @@ export default function Library3D({
     }
   }, [isCssFullscreen]);
 
+  const prevSelectedDeskCameraRef = useRef<number | null>(selectedDesk);
   useEffect(() => {
-    targetCameraYawRef.current = selectedDesk === null ? 0 : Math.PI;
-    targetCameraDistanceRef.current = selectedDesk === null ? 3.25 : 2.35;
-    targetCameraPitchRef.current = selectedDesk === null ? 0.24 : 0.16;
+    const prev = prevSelectedDeskCameraRef.current;
+    prevSelectedDeskCameraRef.current = selectedDesk;
+    if (prev === selectedDesk) return;
+    // Preserve the user's current viewing angle; bring far zoom closer when sitting at a desk.
+    if (selectedDesk !== null && cameraTargetRef.current.distance > 3.4) {
+      cameraTargetRef.current.distance = 2.65;
+    }
   }, [selectedDesk]);
 
   useEffect(() => {
@@ -2991,8 +3560,7 @@ export default function Library3D({
       movementRef.current.joystick = { x: 0, y: 0, magnitude: 0 };
       movementRef.current.sprint = false;
       movementRef.current.intensity = 0;
-      viewPointersRef.current.clear();
-      pinchDistanceRef.current = null;
+      cameraControls.clearPointers();
       setIsSprinting(false);
     };
 
@@ -3037,24 +3605,14 @@ export default function Library3D({
   useEffect(() => {
     const el = stageRef.current;
     if (!el) return;
-    const onWheel = (event: WheelEvent) => {
-      event.preventDefault();
-      targetCameraDistanceRef.current = THREE.MathUtils.clamp(
-        targetCameraDistanceRef.current + event.deltaY * 0.0055 * cameraSensitivity,
-        0.65,
-        maxZoomOut
-      );
-    };
     const onTouchMovePreventScroll = (event: TouchEvent) => {
       if (event.cancelable) event.preventDefault();
     };
-    el.addEventListener('wheel', onWheel, { passive: false });
     el.addEventListener('touchmove', onTouchMovePreventScroll, { passive: false });
     return () => {
-      el.removeEventListener('wheel', onWheel);
       el.removeEventListener('touchmove', onTouchMovePreventScroll);
     };
-  }, [cameraSensitivity, maxZoomOut, hasWebGLError, profile?.disable3D]);
+  }, [hasWebGLError, profile?.disable3D]);
 
   const setMoveDirection = useCallback((direction: MoveDirection, pressed: boolean) => {
     if (pressed) movementRef.current.touch.add(direction);
@@ -3069,77 +3627,12 @@ export default function Library3D({
     };
   }, []);
 
-  const setViewPointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
-    const canvas = event.currentTarget.querySelector('canvas');
-    if (!canvas || !(event.target instanceof Node) || !canvas.contains(event.target)) return;
-    if (event.pointerType === 'mouse' && event.button !== 0) return;
-    viewPointersRef.current.set(event.pointerId, { x: event.clientX, y: event.clientY });
-    pointerDownOriginRef.current = { x: event.clientX, y: event.clientY };
-    dragExceededThresholdRef.current = false;
-    try {
-      if (!canvas.hasPointerCapture(event.pointerId)) canvas.setPointerCapture(event.pointerId);
-    } catch {
-      // Fallback for embedded browsers
-    }
-    if (viewPointersRef.current.size === 2) {
-      const points = Array.from(viewPointersRef.current.values());
-      pinchDistanceRef.current = Math.hypot(points[1].x - points[0].x, points[1].y - points[0].y);
-    }
-  };
-
-  const setViewPointerMove = (event: ReactPointerEvent<HTMLDivElement>) => {
-    const previous = viewPointersRef.current.get(event.pointerId);
-    if (!previous) return;
-    event.preventDefault();
-    const dx = event.clientX - previous.x;
-    const dy = event.clientY - previous.y;
-    viewPointersRef.current.set(event.pointerId, { x: event.clientX, y: event.clientY });
-
-    if (pointerDownOriginRef.current) {
-      const totalDist = Math.hypot(
-        event.clientX - pointerDownOriginRef.current.x,
-        event.clientY - pointerDownOriginRef.current.y
-      );
-      if (totalDist > 6) dragExceededThresholdRef.current = true;
-    }
-
-    if (viewPointersRef.current.size >= 2) {
-      const points = Array.from(viewPointersRef.current.values());
-      const nextDistance = Math.hypot(points[1].x - points[0].x, points[1].y - points[0].y);
-      if (pinchDistanceRef.current !== null) {
-        targetCameraDistanceRef.current = THREE.MathUtils.clamp(
-          targetCameraDistanceRef.current - (nextDistance - pinchDistanceRef.current) * 0.014 * cameraSensitivity,
-          0.65,
-          maxZoomOut
-        );
-      }
-      pinchDistanceRef.current = nextDistance;
-      return;
-    }
-
-    const nextYaw = targetCameraYawRef.current - dx * 0.0065 * cameraSensitivity;
-    targetCameraYawRef.current = Math.atan2(Math.sin(nextYaw), Math.cos(nextYaw));
-    targetCameraPitchRef.current = THREE.MathUtils.clamp(
-      targetCameraPitchRef.current + dy * 0.0045 * cameraSensitivity,
-      0.04,
-      1.15
-    );
-  };
-
-  const setViewPointerUp = (event: ReactPointerEvent<HTMLDivElement>) => {
-    viewPointersRef.current.delete(event.pointerId);
-    if (viewPointersRef.current.size < 2) pinchDistanceRef.current = null;
-    if (dragExceededThresholdRef.current) {
-      window.setTimeout(() => {
-        dragExceededThresholdRef.current = false;
-      }, 0);
-    }
-  };
-
   const resetCameraView = useCallback(() => {
-    targetCameraYawRef.current = selectedDesk === null ? 0 : Math.PI;
-    targetCameraDistanceRef.current = selectedDesk === null ? 3.25 : 2.35;
-    targetCameraPitchRef.current = selectedDesk === null ? 0.24 : 0.16;
+    cameraTargetRef.current = {
+      yaw: Math.PI,
+      distance: selectedDesk === null ? 3.1 : 2.35,
+      pitch: selectedDesk === null ? 0.24 : 0.16,
+    };
   }, [selectedDesk]);
 
   useEffect(() => {
@@ -3178,6 +3671,10 @@ export default function Library3D({
       if (contextLostTimerRef.current !== null) {
         window.clearTimeout(contextLostTimerRef.current);
         contextLostTimerRef.current = null;
+      }
+      if (doorExitTimerRef.current !== null) {
+        window.clearTimeout(doorExitTimerRef.current);
+        doorExitTimerRef.current = null;
       }
     };
   }, []);
@@ -3255,10 +3752,16 @@ export default function Library3D({
     if (prevAuthUserIdRef.current !== undefined && prevAuthUserIdRef.current !== authUserId) {
       pendingReservationDeskRef.current = null;
       leavingDeskRef.current = null;
+      seatIntentSeqRef.current += 1;
+      enteredAtRef.current = Date.now();
+      suppressInitialCampusSeatRef.current = Boolean(onCampusRef.current);
       setSelectedDesk(null);
+      setIsDoorOpen(false);
       setDeskStudyMode('book');
-      playerPositionRef.current.set(0, 0, 0.2);
-      playerRotationRef.current = Math.PI;
+      playerPositionRef.current.set(
+        ...(onCampusRef.current ? LIBRARY_CAMPUS_ENTRY_POS : ([0, 0, 0.2] as const))
+      );
+      playerRotationRef.current = 0;
     }
     prevAuthUserIdRef.current = authUserId;
   }, [authUserId]);
@@ -3289,6 +3792,17 @@ export default function Library3D({
           return;
         }
 
+        // Entering the Study Library through the Campus front door always begins standing:
+        // ignore and release any leftover DB seat row instead of snapping onto a desk.
+        if (suppressInitialCampusSeatRef.current && selectedDeskRef.current === null) {
+          suppressInitialCampusSeatRef.current = false;
+          if (ownDesk) {
+            leavingDeskRef.current = ownDesk.deskIndex;
+            void client.leaveDesk(ownDesk.deskIndex);
+            return;
+          }
+        }
+
         // While releasing, ignore stale snapshots that still contain the old seat.
         const leavingDesk = leavingDeskRef.current;
         if (leavingDesk !== null) {
@@ -3300,6 +3814,11 @@ export default function Library3D({
         // is held locally (e.g. during tab-resume lease renewal or network hiccup).
         // Real lease loss is handled exclusively via onLeaseLost below.
         if (!ownDesk && client.hasActiveReservation()) {
+          return;
+        }
+        // Similarly, if the user clicked Stand Up locally and has not initiated a new
+        // reservation, never let an un-cleared DB row automatically sit them back down.
+        if (ownDesk && selectedDeskRef.current === null && !client.hasActiveReservation()) {
           return;
         }
 
@@ -3386,6 +3905,7 @@ export default function Library3D({
           studyMode: deskStudyMode,
           isStudying: shareLive && currentSession?.status === 'active',
           isPaused: shareLive && currentSession?.status === 'paused',
+          doorOpen: isDoorOpen,
         },
         force
       );
@@ -3398,16 +3918,26 @@ export default function Library3D({
       publicAppearance,
       selectedDesk,
       deskStudyMode,
+      isDoorOpen,
       profile?.shareLiveStatus,
       currentSession?.status,
     ]
   );
 
+  const roomBoundsRef = useRef<RoomBounds>(getRoomBounds(8));
+
   const handlePlayerMove = useCallback(
     (x: number, z: number, rotY: number, moving: boolean) => {
+      if (onCampus && shouldExitLibraryViaGate(x, z, roomBoundsRef.current)) {
+        onCampus();
+        return;
+      }
+      if (isDoorOpen && z > -0.8) {
+        setIsDoorOpen(false);
+      }
       publishAvatar(x, z, rotY, moving, false);
     },
-    [publishAvatar]
+    [publishAvatar, onCampus, isDoorOpen]
   );
 
   useEffect(() => {
@@ -3643,6 +4173,7 @@ export default function Library3D({
   const roomSeatCount = computeRoomSeatCount(occupiedCount, highestOccupiedIndex);
   const roomDeskPositions = useMemo(() => createDeskPositions(roomSeatCount), [roomSeatCount]);
   const roomBounds = useMemo(() => getRoomBounds(roomSeatCount), [roomSeatCount]);
+  roomBoundsRef.current = roomBounds;
   const freeCount = Math.max(0, roomSeatCount - occupiedCount);
 
   // Privacy-safe anonymous aggregate counts for the front Focus Wall:
@@ -3693,10 +4224,14 @@ export default function Library3D({
 
   const handleSelectDesk = useCallback(
     async (deskIdx: number, fromCanvas = false) => {
-      if (fromCanvas && dragExceededThresholdRef.current) {
-        dragExceededThresholdRef.current = false;
+      if (fromCanvas && cameraControls.didDragRef.current) {
+        cameraControls.didDragRef.current = false;
         return;
       }
+      if (onCampusRef.current && Date.now() - enteredAtRef.current < 450) {
+        return;
+      }
+      suppressInitialCampusSeatRef.current = false;
       if (isReservingDesk) return;
       if (!Number.isInteger(deskIdx) || deskIdx < 0 || deskIdx >= roomSeatCount) {
         setDeskError('That seat is outside the current library capacity. Please refresh the seat list.');
@@ -3724,6 +4259,8 @@ export default function Library3D({
         // back to the previously selected desk.
         const previousDesk = selectedDesk;
         const previousStudyMode = deskStudyMode;
+        const seatSeq = ++seatIntentSeqRef.current;
+        leavingDeskRef.current = null;
         pendingReservationDeskRef.current = deskIdx;
         setSelectedDesk(deskIdx);
         setDeskStudyMode('book');
@@ -3739,6 +4276,10 @@ export default function Library3D({
         try {
           const initialPayload = buildDeskPayloadRef.current(deskIdx, 'book');
           const result = await client.occupyDesk(initialPayload);
+          if (seatIntentSeqRef.current !== seatSeq) {
+            // The player stood up or switched seats while reserve_library_desk was in flight.
+            return;
+          }
           pendingReservationDeskRef.current = null;
           if (result.acquired) {
             setSelectedDesk(deskIdx);
@@ -3786,12 +4327,15 @@ export default function Library3D({
             setDeskError(result.error || 'This desk could not be reserved.');
           }
         } catch (error) {
+          if (seatIntentSeqRef.current !== seatSeq) return;
           pendingReservationDeskRef.current = null;
           setSelectedDesk(previousDesk);
           setDeskStudyMode(previousStudyMode);
           setDeskError(error instanceof Error ? error.message : 'Desk reservation failed.');
         } finally {
-          setIsReservingDesk(false);
+          if (seatIntentSeqRef.current === seatSeq) {
+            setIsReservingDesk(false);
+          }
         }
         return;
       }
@@ -3800,7 +4344,10 @@ export default function Library3D({
         setDeskError('Enable shared library visibility in Account Settings to take a desk.');
         return;
       }
+      seatIntentSeqRef.current += 1;
+      leavingDeskRef.current = null;
       setSelectedDesk(deskIdx);
+      setIsDoorOpen(false);
       setDeskStudyMode('book');
       setNearbyDesk(null);
       setIsSprinting(false);
@@ -3821,8 +4368,8 @@ export default function Library3D({
   );
 
   const handleInspectDeskFromCanvas = useCallback((idx: number) => {
-    if (dragExceededThresholdRef.current) {
-      dragExceededThresholdRef.current = false;
+    if (cameraControls.didDragRef.current) {
+      cameraControls.didDragRef.current = false;
       return;
     }
     const occ = occupantsRef.current.get(idx);
@@ -3831,11 +4378,13 @@ export default function Library3D({
     }
   }, []);
 
-  // Keyboard 'E' key interaction for sitting at the nearest nearby desk
+  const leaveDeskRef = useRef<() => void>(() => {});
+
+  // Keyboard 'E' key interaction (sit/open door) and 'R' key (stand up from desk)
   useEffect(() => {
     if (!isActive) return;
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.code !== 'KeyE' || event.repeat) return;
+      if (event.repeat) return;
       const target = event.target;
       if (
         target instanceof HTMLElement &&
@@ -3843,17 +4392,47 @@ export default function Library3D({
       ) {
         return;
       }
-      if (selectedDesk === null && nearbyDesk !== null) {
+      if (event.code === 'KeyE') {
+        if (onCampusRef.current && Date.now() - enteredAtRef.current < 450) {
+          return;
+        }
+        if (selectedDesk === null && nearbyDesk !== null) {
+          event.preventDefault();
+          void handleSelectDesk(nearbyDesk, false);
+        } else if (selectedDesk === null && nearEntranceDoor) {
+          event.preventDefault();
+          setIsDoorOpen((prev) => !prev);
+        }
+      } else if (event.code === 'KeyR' && selectedDesk !== null && !showAvatarStudio && !showCameraSettings) {
         event.preventDefault();
-        void handleSelectDesk(nearbyDesk, false);
+        leaveDeskRef.current();
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [isActive, selectedDesk, nearbyDesk, handleSelectDesk]);
+  }, [isActive, selectedDesk, nearbyDesk, nearEntranceDoor, showAvatarStudio, showCameraSettings, handleSelectDesk]);
+
+  const handleAutoOpenDoor = useCallback(() => {
+    setIsDoorOpen(true);
+  }, []);
+
+  const handleExitViaDoor = useCallback(() => {
+    if (!onCampus) return;
+    if (!isDoorOpen) {
+      setIsDoorOpen(true);
+      if (doorExitTimerRef.current !== null) window.clearTimeout(doorExitTimerRef.current);
+      doorExitTimerRef.current = window.setTimeout(() => {
+        doorExitTimerRef.current = null;
+        onCampus();
+      }, 220);
+      return;
+    }
+    onCampus();
+  }, [isDoorOpen, onCampus]);
 
   const handleLeaveDesk = async () => {
     const leavingDesk = selectedDesk;
+    const leaveSeq = ++seatIntentSeqRef.current;
     setDeskError(null);
     if (leavingDesk !== null) leavingDeskRef.current = leavingDesk;
     setSelectedDesk(null);
@@ -3898,14 +4477,32 @@ export default function Library3D({
       );
     }
 
+    pendingReservationDeskRef.current = null;
+    setIsReservingDesk(false);
     if (presenceRef.current && leavingDesk !== null) {
       const released = await presenceRef.current.leaveDesk(leavingDesk, standSnapshot);
-      if (!released) {
-        leavingDeskRef.current = null;
-        setSelectedDesk(leavingDesk);
-        setDeskError('Could not release your desk. Please try standing up again.');
+      if (!released && seatIntentSeqRef.current === leaveSeq) {
+        // Keep the player standing and walking locally instead of trapping them back in the desk.
+        setDeskError('Desk release is syncing — retrying automatically.');
+        const clientRef = presenceRef.current;
+        if (typeof navigator === 'undefined' || navigator.onLine) {
+          window.setTimeout(() => {
+            if (
+              seatIntentSeqRef.current === leaveSeq &&
+              leavingDeskRef.current === leavingDesk &&
+              presenceRef.current === clientRef
+            ) {
+              void clientRef.leaveDesk(leavingDesk, standSnapshot);
+            }
+          }, 2500);
+        }
+      } else if (released && seatIntentSeqRef.current === leaveSeq) {
+        setDeskError(null);
       }
     }
+  };
+  leaveDeskRef.current = () => {
+    void handleLeaveDesk();
   };
 
   const sitAtNearbyDesk = () => {
@@ -4078,6 +4675,12 @@ export default function Library3D({
               {isFullscreen ? 'Exit Fullscreen' : 'Fullscreen'}
             </span>
           </button>
+          {onCampus && selectedDesk === null && !isReservingDesk && (
+            <button type="button" onClick={onCampus}
+              className="px-3 py-2 rounded-lg text-xs font-bold bg-emerald-700 text-white">
+              Campus
+            </button>
+          )}
           {onExitToApp && !isFullscreen && (
             <button
               type="button"
@@ -4109,17 +4712,25 @@ export default function Library3D({
           )}
           {selectedDesk !== null ? (
             <button
+              key="leave-desk-btn"
               type="button"
-              onClick={() => void handleLeaveDesk()}
+              onClick={(e) => {
+                e.currentTarget.blur();
+                void handleLeaveDesk();
+              }}
               disabled={isReservingDesk}
               className="px-3 py-1.5 rounded-lg text-xs font-medium bg-red-50 dark:bg-red-900/20 text-red-600 dark:text-red-400 hover:bg-red-100 inline-flex items-center gap-1.5 disabled:opacity-50"
             >
-              <LeaveIcon size={13} /> {isCompactLandscape ? `Stand (${selectedDesk + 1})` : `Leave Desk ${selectedDesk + 1}`}
+              <LeaveIcon size={13} /> {isCompactLandscape ? `Stand (${selectedDesk + 1})` : `Leave Desk ${selectedDesk + 1} (R)`}
             </button>
           ) : (
             <button
+              key="take-free-desk-btn"
               type="button"
-              onClick={handleTakeFreeDesk}
+              onClick={(e) => {
+                e.currentTarget.blur();
+                handleTakeFreeDesk();
+              }}
               disabled={freeCount === 0 || isReservingDesk}
               className="px-3 py-1.5 rounded-lg text-xs font-medium bg-emerald-500 hover:bg-emerald-600 text-white disabled:opacity-50 inline-flex items-center gap-1.5"
             >
@@ -4429,15 +5040,16 @@ export default function Library3D({
           ref={stageRef}
           className="library-scene-stage flex-1 min-h-[220px] sm:min-h-[300px] rounded-xl overflow-hidden border border-amber-100 dark:border-gray-700 relative bg-[#E7D5B9] shadow-inner"
           style={{ touchAction: 'none', cursor: 'grab' }}
-          onPointerDown={setViewPointerDown}
-          onPointerMove={setViewPointerMove}
-          onPointerUp={setViewPointerUp}
-          onPointerCancel={setViewPointerUp}
-          onLostPointerCapture={setViewPointerUp}
+          onPointerDown={cameraControls.onPointerDown}
+          onPointerMove={cameraControls.onPointerMove}
+          onPointerUp={cameraControls.onPointerUp}
+          onPointerCancel={cameraControls.onPointerUp}
+          onLostPointerCapture={cameraControls.onPointerUp}
+          onContextMenu={cameraControls.onContextMenu}
         >
           {showHudOverlay && !isCompactViewport && (
             <div className="absolute top-3 left-3 z-10 bg-white/90 dark:bg-gray-800/90 backdrop-blur-sm rounded-lg px-3 py-1.5 text-xs text-gray-700 dark:text-gray-200 shadow-sm pointer-events-none">
-              Drag to orbit 360° • WASD / Arrows to walk • Shift sprint • E to sit • Scroll / pinch to zoom
+              Right/left-drag to orbit 360° • WASD / Arrows to walk • Shift sprint • E sit/door • R stand up • Scroll / pinch to zoom
             </div>
           )}
 
@@ -4544,12 +5156,14 @@ export default function Library3D({
                   playerPositionRef={playerPositionRef}
                   playerRotationRef={playerRotationRef}
                   cameraYawRef={cameraYawRef}
-                  targetCameraYawRef={targetCameraYawRef}
-                  targetCameraDistanceRef={targetCameraDistanceRef}
-                  targetCameraPitchRef={targetCameraPitchRef}
+                  cameraTargetRef={cameraTargetRef}
                   maxZoomOut={maxZoomOut}
+                  onCameraStateChange={onCameraStateChange}
                   selectedDesk={selectedDesk}
+                  isDoorOpen={isDoorOpen}
                   onNearbyDesk={setNearbyDesk}
+                  onNearEntranceChange={setNearEntranceDoor}
+                  onAutoOpenDoor={handleAutoOpenDoor}
                   onPlayerMove={handlePlayerMove}
                   showPlayer={selectedDesk === null}
                   deskPositions={roomDeskPositions}
@@ -4557,6 +5171,11 @@ export default function Library3D({
                   playerColor={profile?.avatarColor || '#10b981'}
                   playerAppearance={localAppearance}
                   playerName={publicDisplayName}
+                  playerDurationText={
+                    hasSession && currentSession
+                      ? formatTimerClock(calculateLiveElapsed(currentSession, nowMs))
+                      : undefined
+                  }
                   stageRef={stageRef}
                   isFullscreen={isFullscreen || isCssFullscreen}
                   communityActiveCount={communityActiveCount}
@@ -4662,8 +5281,12 @@ export default function Library3D({
                 <>
                   {nearbyDesk !== null ? (
                     <button
+                      key="sit-nearby-btn"
                       type="button"
-                      onClick={sitAtNearbyDesk}
+                      onClick={(e) => {
+                        e.currentTarget.blur();
+                        sitAtNearbyDesk();
+                      }}
                       disabled={isReservingDesk}
                       className="library-sit-button"
                       aria-label={`Sit at Desk ${nearbyDesk + 1}`}
@@ -4671,10 +5294,32 @@ export default function Library3D({
                       <Armchair size={16} />
                       {isReservingDesk ? 'Reserving...' : `Sit at Desk ${nearbyDesk + 1} (E)`}
                     </button>
+                  ) : nearEntranceDoor ? (
+                    <div className="flex items-center gap-1.5 flex-wrap justify-end">
+                      <button
+                        type="button"
+                        onClick={() => setIsDoorOpen((prev) => !prev)}
+                        className="library-sit-button"
+                        aria-label={isDoorOpen ? 'Close entrance doors' : 'Open entrance doors'}
+                      >
+                        <DoorOpen size={16} />
+                        {isDoorOpen ? 'Close Door (E)' : 'Open Door (E)'}
+                      </button>
+                      {onCampus && (
+                        <button
+                          type="button"
+                          onClick={handleExitViaDoor}
+                          className="library-action-pill"
+                        >
+                          <LeaveIcon size={14} />
+                          <span>Go to Campus</span>
+                        </button>
+                      )}
+                    </div>
                   ) : (
                     !isCompactViewport && (
                       <div className="library-walk-hint">
-                        Walk near any side of a free desk to sit
+                        Walk near any side of a free desk or the front doors
                       </div>
                     )
                   )}
@@ -4734,12 +5379,16 @@ export default function Library3D({
                         <RotateCcw size={14} /> Reset
                       </button>
                       <button
+                        key="stand-up-btn"
                         type="button"
-                        onClick={() => void handleLeaveDesk()}
+                        onClick={(e) => {
+                          e.currentTarget.blur();
+                          void handleLeaveDesk();
+                        }}
                         disabled={isReservingDesk}
                         className="library-action-pill is-danger"
                       >
-                        <LeaveIcon size={14} /> Stand Up
+                        <LeaveIcon size={14} /> Stand Up (R)
                       </button>
                     </div>
                   </>

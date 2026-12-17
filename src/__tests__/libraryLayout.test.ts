@@ -3,6 +3,8 @@ import * as THREE from 'three';
 import {
   CHAIR_Z_OFFSET,
   ENTRANCE_PORCH_MIN_Z,
+  ENTRANCE_STAIRS_MIN_Z,
+  LIBRARY_CAMPUS_ENTRY_POS,
   MAX_LIBRARY_DESKS,
   computeRoomSeatCount,
   createDeskPositions,
@@ -10,10 +12,12 @@ import {
   findSafeStandPosition,
   getDeskCollisionBoxes,
   getFurnitureCollisionBoxes,
+  getLibraryEntranceElevation,
   getRoomBounds,
   isBlockedPlayerPosition,
   isPointNearEntranceDoor,
   resolveThirdPersonCameraPosition,
+  shouldExitLibraryViaGate,
   shouldOpenEntranceDoor,
 } from '../utils/libraryLayout';
 import { SEATED_STUDY_POSE, resolveDeskStudyMode } from '../components/Library3D';
@@ -254,5 +258,35 @@ describe('Library Layout, Entrance, 4-Side Sitting, Per-Desk Mode & Camera Bound
         bounds
       )
     ).toBe(false);
+  });
+
+  it('blocks closed entrance door and steps elevation down exterior stairs when opened', () => {
+    const bounds = getRoomBounds(8);
+    expect(getLibraryEntranceElevation(0, ENTRANCE_PORCH_MIN_Z + 0.2)).toBe(0);
+    expect(getLibraryEntranceElevation(0, -6.95)).toBe(-0.22);
+    expect(getLibraryEntranceElevation(0, -7.4)).toBe(-0.44);
+    expect(getLibraryEntranceElevation(0, ENTRANCE_STAIRS_MIN_Z + 0.1)).toBe(-0.66);
+
+    // Closed entrance blocks crossing past front wall into porch/stairs
+    expect(isBlockedPlayerPosition(0, bounds.minZ - 0.5, [], bounds, false)).toBe(true);
+    // Opening the entrance allows stepping across porch and down exterior stairs
+    expect(isBlockedPlayerPosition(0, bounds.minZ - 0.5, [], bounds, true)).toBe(false);
+    expect(isBlockedPlayerPosition(0, -7.4, [], bounds, true)).toBe(false);
+  });
+
+  it('spawns Campus entrants clear of all desks and exits automatically through the open gate', () => {
+    const desks = createDeskPositions(8);
+    const bounds = getRoomBounds(8);
+    const [sx, , sz] = LIBRARY_CAMPUS_ENTRY_POS;
+
+    // Entering the library spawns cleanly in the entrance aisle with no desk in auto-reach
+    expect(isBlockedPlayerPosition(sx, sz, desks, bounds, true)).toBe(false);
+    expect(findNearestReachableDesk(sx, sz, desks, new Set(), bounds, 0.82)).toBeNull();
+
+    // Stepping outside through the oak entrance gate triggers automatic transition to Campus
+    expect(shouldExitLibraryViaGate(0, sz, bounds)).toBe(false);
+    expect(shouldExitLibraryViaGate(0, bounds.minZ - 0.2, bounds)).toBe(false);
+    expect(shouldExitLibraryViaGate(0, bounds.minZ - 0.55, bounds)).toBe(true);
+    expect(shouldExitLibraryViaGate(2.1, bounds.minZ - 0.65, bounds)).toBe(false);
   });
 });

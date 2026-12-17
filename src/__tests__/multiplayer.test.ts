@@ -1420,4 +1420,108 @@ describe('Multiplayer LibraryPresenceClient', () => {
     off();
     vi.useRealTimers();
   });
+
+  it('never automatically re-sits after leaveDesk during in-flight reserve, failed release, or stale DB fetches', async () => {
+    let releaseFailsOnce = false;
+    let resolveInFlightReserve!: (v: unknown) => void;
+    let holdNextReserve = false;
+
+    type RpcImpl = (fn: string, args: Record<string, unknown>) => Promise<unknown>;
+    const rpcMock = supabase!.rpc as unknown as {
+      getMockImplementation: () => RpcImpl | undefined;
+      mockImplementation: (impl: RpcImpl) => void;
+    };
+    const baseRpc = rpcMock.getMockImplementation()!;
+    rpcMock.mockImplementation(async (fn: string, args: Record<string, unknown>) => {
+      if (fn === 'reserve_library_desk' && holdNextReserve) {
+        holdNextReserve = false;
+        const inner = await baseRpc(fn, args);
+        return await new Promise((resolve) => {
+          resolveInFlightReserve = () => resolve(inner);
+        });
+      }
+      if (fn === 'release_library_desk' && releaseFailsOnce) {
+        releaseFailsOnce = false;
+        return { data: null, error: { message: 'Temporary release timeout' } };
+      }
+      return await baseRpc(fn, args);
+    });
+
+    const latestOccupants: LibraryOccupant[][] = [];
+    const client = new LibraryPresenceClient();
+    const off = client.connect('standup-user', (occs) => {
+      latestOccupants.push(occs);
+    });
+    try {
+      await vi.waitFor(() => expect(latestOccupants.length).toBeGreaterThan(0));
+
+      const payload = {
+        userId: 'standup-user',
+        displayName: 'Stand Student',
+        avatarColor: '#10b981',
+        deskIndex: 2,
+        studyMode: 'book' as const,
+        subject: '',
+        topic: '',
+        className: '',
+        academicYear: '',
+        institutionName: '',
+        courseName: '',
+        profileBio: '',
+        shareDisplayName: true,
+        shareProfileDetails: false,
+        shareLiveStatus: false,
+        shareStudyTimer: true,
+        shareStudyStats: false,
+        shareWeeklyStats: false,
+        shareMonthlyStats: false,
+        shareSubjectBreakdown: false,
+        shareTopicBreakdown: false,
+        isStudying: false,
+        isPaused: false,
+        accumulatedMs: 0,
+        lastResumeAt: null,
+        joinedAt: Date.now(),
+        lastHeartbeat: Date.now(),
+      };
+
+      // 1. Sit at Desk 2, then experience a transient failure on release_library_desk
+      await client.occupyDesk(payload);
+      expect(client.hasActiveReservation()).toBe(true);
+      expect(mocks.desks.get(2)?.user_id).toBe('standup-user');
+
+      releaseFailsOnce = true;
+      const releasedFirstAttempt = await client.leaveDesk(2);
+      expect(releasedFirstAttempt).toBe(false);
+      // Must stay standing locally and suppress stale DB rehydration instead of snapping back into Desk 2
+      expect(client.hasActiveReservation()).toBe(false);
+      const fetchedAfterFailedRelease = await client.fetchActiveDesks();
+      expect(fetchedAfterFailedRelease.some((o) => o.isSelf)).toBe(false);
+      expect(client.hasActiveReservation()).toBe(false);
+
+      // Retry succeeds and clears Postgres cleanly
+      const retryOk = await client.leaveDesk(2);
+      expect(retryOk).toBe(true);
+      expect(mocks.desks.has(2)).toBe(false);
+
+      // 2. Sit again with slow in-flight reserve_library_desk, then stand up BEFORE reserve RPC resolves
+      holdNextReserve = true;
+      const pendingOccupy = client.occupyDesk(payload);
+      await vi.waitFor(() => expect(typeof resolveInFlightReserve).toBe('function'));
+
+      const stoodUpMidReserve = await client.leaveDesk(2);
+      expect(stoodUpMidReserve).toBe(true);
+      expect(client.hasActiveReservation()).toBe(false);
+
+      // Now the older reserve_library_desk RPC returns: it must cancel cleanly and never re-seat
+      resolveInFlightReserve(undefined);
+      const occupyRes = await pendingOccupy;
+      expect(occupyRes.acquired).toBe(false);
+      expect(client.hasActiveReservation()).toBe(false);
+      await vi.waitFor(() => expect(mocks.desks.has(2)).toBe(false));
+    } finally {
+      off();
+      rpcMock.mockImplementation(baseRpc);
+    }
+  });
 });

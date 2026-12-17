@@ -1,3 +1,9 @@
+import {
+  resolveObstructedCameraPosition,
+  type CameraBounds3D,
+  type CameraBox3D,
+} from './thirdPersonCamera';
+
 export const INITIAL_LIBRARY_DESKS = 8;
 export const MAX_LIBRARY_DESKS = 160;
 export const LIBRARY_COLUMNS = 4;
@@ -8,9 +14,37 @@ export const CHAIR_Z_OFFSET = -0.64;
 
 export const ENTRANCE_DOOR_HALF_WIDTH = 1.05;
 export const ENTRANCE_PORCH_MIN_Z = -6.7;
+export const ENTRANCE_STAIRS_MIN_Z = -8.1;
 export const ENTRANCE_PORCH_HALF_WIDTH = 1.75;
 export const ENTRANCE_PASSAGE_HALF_WIDTH = 0.82;
 export const ENTRANCE_DOOR_TRIGGER_RADIUS = 2.7;
+export const LIBRARY_CAMPUS_ENTRY_POS: readonly [number, number, number] = [0, 0, -3.9];
+export const LIBRARY_GATE_EXIT_Z_OFFSET = 0.55;
+export const LIBRARY_GATE_EXIT_HALF_WIDTH = 1.55;
+
+/**
+ * Returns true when a walking student inside the Study Library has stepped
+ * outside the oak entrance gate into the Campus doorway transition zone.
+ */
+export function shouldExitLibraryViaGate(
+  x: number,
+  z: number,
+  roomBounds: Pick<RoomBounds, 'minZ'>
+): boolean {
+  return (
+    Number.isFinite(x) &&
+    Number.isFinite(z) &&
+    z <= roomBounds.minZ - LIBRARY_GATE_EXIT_Z_OFFSET &&
+    Math.abs(x) < LIBRARY_GATE_EXIT_HALF_WIDTH
+  );
+}
+
+export function getLibraryEntranceElevation(x: number, z: number): number {
+  if (z >= ENTRANCE_PORCH_MIN_Z || Math.abs(x) > ENTRANCE_PORCH_HALF_WIDTH) return 0;
+  if (z >= -7.15) return -0.22;
+  if (z >= -7.6) return -0.44;
+  return -0.66;
+}
 
 export interface RoomBounds {
   halfWidth: number;
@@ -147,7 +181,7 @@ export function shouldOpenEntranceDoor(
  * Checks whether (x, z) is inside the open doorway threshold or exterior entrance porch.
  */
 export function isInEntranceZone(x: number, z: number, roomBounds: RoomBounds): boolean {
-  if (z < roomBounds.minZ && z >= ENTRANCE_PORCH_MIN_Z + 0.35) {
+  if (z < roomBounds.minZ && z >= ENTRANCE_STAIRS_MIN_Z + 0.25) {
     return Math.abs(x) <= ENTRANCE_PORCH_HALF_WIDTH - 0.35;
   }
   if (z <= roomBounds.walkMinZ && z >= roomBounds.minZ) {
@@ -160,16 +194,20 @@ export function isBlockedPlayerPosition(
   x: number,
   z: number,
   deskPositions: Array<[number, number, number]>,
-  roomBounds: RoomBounds
+  roomBounds: RoomBounds,
+  doorOpen = true
 ): boolean {
   if (!Number.isFinite(x) || !Number.isFinite(z)) return true;
 
-  // Entrance porch & doorway passage allow walking smoothly through the entrance.
+  // Entrance porch, stairs & doorway passage allow walking smoothly through when door is open.
   if (z < roomBounds.walkMinZ) {
+    if (!doorOpen && z <= roomBounds.minZ + 0.12) {
+      return true;
+    }
     if (z >= roomBounds.minZ - 0.25 && z <= roomBounds.walkMinZ) {
       return Math.abs(x) > ENTRANCE_PASSAGE_HALF_WIDTH;
     }
-    if (z >= ENTRANCE_PORCH_MIN_Z + 0.35 && z < roomBounds.minZ - 0.25) {
+    if (z >= ENTRANCE_STAIRS_MIN_Z + 0.25 && z < roomBounds.minZ - 0.25) {
       return Math.abs(x) > ENTRANCE_PORCH_HALF_WIDTH - 0.35;
     }
     return true;
@@ -274,6 +312,39 @@ export function findSafeStandPosition(
   return [0, 0, Math.min(roomBounds.walkMaxZ, dz + 0.92)];
 }
 
+export function getLibraryCameraBounds(
+  focus: { x: number; y: number; z: number },
+  roomBounds: RoomBounds
+): CameraBounds3D {
+  const onPorch = focus.z < roomBounds.minZ + 0.45 && Math.abs(focus.x) <= ENTRANCE_DOOR_HALF_WIDTH + 0.3;
+  const onExteriorStairs = onPorch && focus.z < ENTRANCE_PORCH_MIN_Z;
+  return {
+    minX: onPorch ? -ENTRANCE_PORCH_HALF_WIDTH + 0.3 : -roomBounds.halfWidth + 0.42,
+    maxX: onPorch ? ENTRANCE_PORCH_HALF_WIDTH - 0.3 : roomBounds.halfWidth - 0.42,
+    minZ: onExteriorStairs
+      ? ENTRANCE_STAIRS_MIN_Z - 0.25
+      : onPorch
+        ? ENTRANCE_PORCH_MIN_Z + 0.35
+        : roomBounds.minZ + 0.42,
+    maxZ: roomBounds.maxZ - 0.42,
+    minY: onExteriorStairs ? -0.35 : 0.38,
+    maxY: 4.62,
+  };
+}
+
+export function getLibraryCameraObstacles(roomBounds: RoomBounds): CameraBox3D[] {
+  return getFurnitureCollisionBoxes(roomBounds)
+    .filter((b) => (b.maxY ?? 2.5) > 1.3)
+    .map((b) => ({
+      minX: b.minX,
+      maxX: b.maxX,
+      minY: 0,
+      maxY: b.maxY ?? 2.55,
+      minZ: b.minZ,
+      maxZ: b.maxZ,
+    }));
+}
+
 /**
  * Resolves a third-person camera ray from `focus` toward `desired`, shortening the
  * distance along the exact same direction if it encounters walls, floor, ceiling,
@@ -286,59 +357,24 @@ export function resolveThirdPersonCameraPosition(
   distance: number,
   roomBounds: RoomBounds
 ): { x: number; y: number; z: number } {
-  const safeDist = Math.max(0.55, Math.min(10.0, distance));
-  const safePitch = Math.max(0.04, Math.min(1.15, pitch));
-  const horizontal = Math.cos(safePitch) * safeDist;
-  const vertical = Math.sin(safePitch) * safeDist;
-
-  const dirX = Math.sin(yaw) * horizontal;
-  const dirZ = Math.cos(yaw) * horizontal;
-  const dirY = vertical;
-
-  const onPorch = focus.z < roomBounds.minZ + 0.45 && Math.abs(focus.x) <= ENTRANCE_DOOR_HALF_WIDTH + 0.3;
-  const minX = onPorch ? -ENTRANCE_PORCH_HALF_WIDTH + 0.3 : -roomBounds.halfWidth + 0.42;
-  const maxX = onPorch ? ENTRANCE_PORCH_HALF_WIDTH - 0.3 : roomBounds.halfWidth - 0.42;
-  const minZ = onPorch ? ENTRANCE_PORCH_MIN_Z + 0.35 : roomBounds.minZ + 0.42;
-  const maxZ = roomBounds.maxZ - 0.42;
-  const minY = 0.38;
-  const maxY = 4.62;
-
-  let scale = 1.0;
-  if (dirX > 1e-6) scale = Math.min(scale, (maxX - focus.x) / dirX);
-  else if (dirX < -1e-6) scale = Math.min(scale, (minX - focus.x) / dirX);
-
-  if (dirZ > 1e-6) scale = Math.min(scale, (maxZ - focus.z) / dirZ);
-  else if (dirZ < -1e-6) scale = Math.min(scale, (minZ - focus.z) / dirZ);
-
-  if (dirY > 1e-6) scale = Math.min(scale, (maxY - focus.y) / dirY);
-  else if (dirY < -1e-6) scale = Math.min(scale, (minY - focus.y) / dirY);
-
-  scale = Math.max(0.08, Math.min(1.0, scale));
-
-  const furniture = getFurnitureCollisionBoxes(roomBounds).filter((b) => (b.maxY ?? 2.5) > 1.3);
-  const steps = 12;
-  for (let i = 1; i <= steps; i++) {
-    const t = (i / steps) * scale;
-    const px = focus.x + dirX * t;
-    const py = focus.y + dirY * t;
-    const pz = focus.z + dirZ * t;
-    const hitsShelf = furniture.some(
-      (b) =>
-        px >= b.minX - 0.22 &&
-        px <= b.maxX + 0.22 &&
-        pz >= b.minZ - 0.22 &&
-        pz <= b.maxZ + 0.22 &&
-        py <= (b.maxY ?? 2.55) + 0.15
-    );
-    if (hitsShelf) {
-      scale = Math.max(0.08, ((i - 1) / steps) * scale);
-      break;
-    }
-  }
-
+  const resolved = resolveObstructedCameraPosition({
+    focus,
+    yaw,
+    pitch,
+    distance,
+    bounds: getLibraryCameraBounds(focus, roomBounds),
+    obstacles: getLibraryCameraObstacles(roomBounds),
+    minPitch: 0.04,
+    maxPitch: 1.15,
+    minDistance: 0.55,
+    maxDistance: 10.0,
+    obstaclePadding: 0.22,
+    steps: 12,
+    minScale: 0.08,
+  });
   return {
-    x: focus.x + dirX * scale,
-    y: Math.max(minY, Math.min(maxY, focus.y + dirY * scale)),
-    z: focus.z + dirZ * scale,
+    x: resolved.x,
+    y: resolved.y,
+    z: resolved.z,
   };
 }

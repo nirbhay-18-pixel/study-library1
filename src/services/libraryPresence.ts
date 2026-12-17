@@ -27,7 +27,7 @@ const MOVE_THROTTLE_MS = 65;
  * avoiding desktop/laptop background-tab setInterval throttling (60s+) that would
  * otherwise stall seat lease renewals and presence keepalives.
  */
-function createBackgroundInterval(fn: () => void, intervalMs: number): () => void {
+export function createBackgroundInterval(fn: () => void, intervalMs: number): () => void {
   const safeMs = Math.max(250, Math.floor(intervalMs));
   if (
     typeof window !== 'undefined' &&
@@ -126,6 +126,7 @@ export interface RemoteAvatarState {
   studyMode: StudyMode;
   isStudying: boolean;
   isPaused: boolean;
+  doorOpen?: boolean;
   updatedAt: number;
 }
 
@@ -142,6 +143,7 @@ export interface AvatarBroadcastPayload {
   studyMode: StudyMode;
   isStudying: boolean;
   isPaused: boolean;
+  doorOpen?: boolean;
   ts: number;
 }
 
@@ -387,13 +389,14 @@ function sanitizeAvatarState(
     avatarColor: sanitizeColor(raw.avatarColor),
     avatarAppearance: sanitizeCharacterAppearance(raw.avatarAppearance),
     x: Number.isFinite(x) ? Math.max(-5.2, Math.min(5.2, x)) : 0,
-    z: Number.isFinite(z) ? Math.max(-6.8, Math.min(130, z)) : 0.2,
+    z: Number.isFinite(z) ? Math.max(-8.2, Math.min(130, z)) : 0.2,
     rotationY: Number.isFinite(rotationY) ? rotationY : Math.PI,
     isMoving: Boolean(raw.isMoving),
     deskIndex,
     studyMode: sanitizeStudyMode(raw.studyMode),
     isStudying: Boolean(raw.isStudying),
     isPaused: Boolean(raw.isPaused),
+    doorOpen: Boolean(raw.doorOpen),
     // Always measure avatar freshness on the receiver's local clock so sender/receiver clock skew cannot evict active players.
     updatedAt: now,
     senderTs: Number.isFinite(Number(raw.ts)) ? Number(raw.ts) : now,
@@ -556,6 +559,8 @@ export class LibraryPresenceClient {
   private leaseRenewalPromise: Promise<boolean> | null = null;
   private pendingLeaseSync = false;
   private isLeavingDesk = false;
+  private suppressSelfRehydrate = false;
+  private seatActionEpoch = 0;
   private fetchSeq = 0;
   private lastOccupants: LibraryOccupant[] = [];
   private skewedResumeAnchors = new Map<string, { rawResumeAt: number; effectiveResumeAt: number }>();
@@ -747,6 +752,7 @@ export class LibraryPresenceClient {
   async fetchActiveDesks(): Promise<LibraryOccupant[]> {
     if (!supabase || !this.activeUserId) return [];
     const requestUserId = this.activeUserId;
+    const startedSeatEpoch = this.seatActionEpoch;
     const seq = ++this.fetchSeq;
     const fetchStartedAt = Date.now();
     const { data, error } = await supabase
@@ -768,13 +774,30 @@ export class LibraryPresenceClient {
     const fetchNow = Date.now();
     const activeRemoteResumeIds = new Set<string>();
     const rows = (Array.isArray(data) ? data : []) as DeskRow[];
+    const hasRawSelfRow = rows.some((row) => row?.user_id === requestUserId);
+    const ignoreStaleSelfRow =
+      this.isLeavingDesk ||
+      this.seatActionEpoch !== startedSeatEpoch ||
+      (!this.currentPayload && this.suppressSelfRehydrate);
+
+    if (
+      this.suppressSelfRehydrate &&
+      !this.isLeavingDesk &&
+      this.seatActionEpoch === startedSeatEpoch &&
+      !hasRawSelfRow
+    ) {
+      // Postgres cleanly confirmed our seat row is gone after standing up.
+      this.suppressSelfRehydrate = false;
+    }
+
     const occupants = rows
       .filter(
         (row) =>
           Boolean(row && typeof row.user_id === 'string' && row.user_id.length > 0) &&
           Number.isInteger(row.desk_index) &&
           row.desk_index >= 0 &&
-          row.desk_index < MAX_LIBRARY_DESKS
+          row.desk_index < MAX_LIBRARY_DESKS &&
+          !(ignoreStaleSelfRow && row.user_id === requestUserId)
       )
       .map((row) => {
         const joinedAt = new Date(row.joined_at).getTime();
@@ -878,7 +901,7 @@ export class LibraryPresenceClient {
 
     const mergedOccupants = this.buildMergedOccupants(fetchNow);
     const ownRow = occupants.find((occ) => occ.isSelf);
-    if (ownRow && !this.currentPayload && !this.isLeavingDesk) {
+    if (ownRow && !this.currentPayload && !this.isLeavingDesk && !this.suppressSelfRehydrate) {
       // Hydrate local reservation state when returning/reloading into an already-occupied seat
       // so subsequent timer start/pause updates and heartbeat renewals sync normally.
       const { isSelf: _isSelf, isDemo: _isDemo, ...hydrated } = ownRow;
@@ -1288,6 +1311,7 @@ export class LibraryPresenceClient {
             z: parsed.z,
             rotationY: parsed.rotationY,
             isMoving: parsed.isMoving,
+            doorOpen: parsed.doorOpen,
             updatedAt: rxNow,
           });
         } else {
@@ -1461,6 +1485,8 @@ export class LibraryPresenceClient {
     this.leaseRenewalPromise = null;
     this.pendingLeaseSync = false;
     this.isLeavingDesk = false;
+    this.suppressSelfRehydrate = false;
+    this.seatActionEpoch = 0;
     this.isSubscribed = false;
     this.hasTrackedPresence = false;
     this.reconnectAttempt = 0;
@@ -1605,6 +1631,7 @@ export class LibraryPresenceClient {
       prev.studyMode !== state.studyMode ||
       prev.isStudying !== state.isStudying ||
       prev.isPaused !== state.isPaused ||
+      Boolean(prev.doorOpen) !== Boolean(state.doorOpen) ||
       prev.displayName !== state.displayName ||
       prev.avatarColor !== state.avatarColor ||
       JSON.stringify(prev.avatarAppearance ?? null) !== JSON.stringify(state.avatarAppearance ?? null);
@@ -1648,7 +1675,9 @@ export class LibraryPresenceClient {
     }
 
     this.isLeavingDesk = false;
+    this.suppressSelfRehydrate = false;
     this.pendingLeaseSync = false;
+    const actionEpoch = ++this.seatActionEpoch;
 
     const previousPayload = this.currentPayload;
     const previousPresenceState = this.lastPresenceState;
@@ -1682,6 +1711,7 @@ export class LibraryPresenceClient {
     const rollbackOptimisticSeat = () => {
       if (
         this.activeUserId !== requestUserId ||
+        this.seatActionEpoch !== actionEpoch ||
         this.isLeavingDesk ||
         this.currentPayload?.deskIndex !== payload.deskIndex
       ) {
@@ -1725,11 +1755,12 @@ export class LibraryPresenceClient {
 
       if (
         this.activeUserId !== requestUserId ||
+        this.seatActionEpoch !== actionEpoch ||
         this.isLeavingDesk ||
         !this.currentPayload ||
         this.currentPayload.deskIndex !== payload.deskIndex
       ) {
-        if (this.activeUserId === requestUserId) {
+        if (requestUserId && supabase) {
           void supabase.rpc('release_library_desk', {
             p_expected_user_id: requestUserId,
             p_desk_index: payload.deskIndex,
@@ -1902,6 +1933,7 @@ export class LibraryPresenceClient {
       this.pendingLeaseSync = false;
       const payload = this.currentPayload;
       const requestUserId = this.activeUserId;
+      const renewEpoch = this.seatActionEpoch;
       if (!supabase || !payload || !requestUserId || this.isLeavingDesk) return false;
 
       const args = {
@@ -1931,6 +1963,7 @@ export class LibraryPresenceClient {
       // was in flight. Never restore a reservation after that local action.
       if (
         this.activeUserId !== requestUserId ||
+        this.seatActionEpoch !== renewEpoch ||
         !this.currentPayload ||
         this.currentPayload.deskIndex !== payload.deskIndex ||
         this.isLeavingDesk
@@ -1961,17 +1994,24 @@ export class LibraryPresenceClient {
         return false;
       }
 
+      const reserveResult = Array.isArray(reserveData) ? reserveData[0] : reserveData;
       if (
         this.activeUserId !== requestUserId ||
+        this.seatActionEpoch !== renewEpoch ||
         !this.currentPayload ||
         this.currentPayload.deskIndex !== payload.deskIndex ||
         this.isLeavingDesk
       ) {
+        if (reserveResult?.acquired === true && requestUserId && supabase) {
+          void supabase.rpc('release_library_desk', {
+            p_expected_user_id: requestUserId,
+            p_desk_index: payload.deskIndex,
+          });
+        }
         this.pendingLeaseSync = false;
         return false;
       }
 
-      const reserveResult = Array.isArray(reserveData) ? reserveData[0] : reserveData;
       if (reserveResult?.acquired === true) {
         const now = Date.now();
         this.currentPayload = { ...this.currentPayload, lastHeartbeat: now };
@@ -2017,46 +2057,53 @@ export class LibraryPresenceClient {
     // After a page refresh currentPayload may not be hydrated yet, so accept the
     // selected desk from the UI as a safe fallback for releasing this user's seat.
     const previousPayload = this.currentPayload;
-    const previousPresenceState = this.lastPresenceState;
     const deskIndex = previousPayload?.deskIndex ?? fallbackDeskIndex ?? null;
+    const leaveEpoch = ++this.seatActionEpoch;
+    const requestUserId = this.activeUserId;
     this.isLeavingDesk = true;
+    this.suppressSelfRehydrate = true;
     this.pendingLeaseSync = false;
     this.currentPayload = null;
+    if (this.lastPresenceState) {
+      this.lastPresenceState = {
+        ...this.lastPresenceState,
+        deskIndex: null,
+        isMoving: false,
+      };
+    }
+    if (requestUserId) {
+      this.dbOccupants.delete(requestUserId);
+      this.liveDeskOverrides.delete(requestUserId);
+      this.emitMergedOccupants();
+    }
     if (deskIndex !== null || previousPayload) {
       this.broadcastDeskState(null, undefined, standAvatar);
     }
-    if (!supabase || deskIndex === null) {
+    if (!supabase || !requestUserId || deskIndex === null) {
       this.isLeavingDesk = false;
       return true;
     }
 
     try {
       const { error } = await supabase.rpc('release_library_desk', {
-        p_expected_user_id: this.activeUserId,
+        p_expected_user_id: requestUserId,
         p_desk_index: deskIndex,
       });
       if (error) {
-        this.currentPayload = previousPayload;
-        if (previousPresenceState) {
-          this.lastPresenceState = previousPresenceState;
-          if (this.channel && this.isSubscribed) {
-            this.hasTrackedPresence = true;
-            void this.channel.track({ ...previousPresenceState, ts: Date.now() });
-          }
-        }
-        if (previousPayload) {
-          this.broadcastDeskState(previousPayload.deskIndex, previousPayload);
-        }
+        // Never restore currentPayload when leaving failed transiently; keep local user
+        // standing and let the background retry clean up the server row.
         this.onStatusChange?.('error');
         return false;
       }
 
-      // Reconcile asynchronously. The local avatar is already standing and the
-      // component suppresses its stale seated row while this fetch catches up.
-      void this.fetchActiveDesks();
       return true;
     } finally {
-      this.isLeavingDesk = false;
+      if (this.seatActionEpoch === leaveEpoch) {
+        this.isLeavingDesk = false;
+      }
+      // Reconcile once release has settled (after isLeavingDesk is cleared) so any
+      // out-of-order pre-release fetches are cleanly superseded.
+      void this.fetchActiveDesks();
     }
   }
 }

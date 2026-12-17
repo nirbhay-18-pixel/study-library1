@@ -12,6 +12,7 @@ import {
   saveUserPreferences,
 } from '../db/database';
 import { registerProfileSyncListener, syncWithCloud } from '../services/syncService';
+import { releaseAllActiveCampusTickets } from '../campus/rooms';
 import { useStudyStore } from './useStudyStore';
 import {
   DEFAULT_CHARACTER_APPEARANCE,
@@ -268,12 +269,13 @@ export const useAuthStore = create<AuthState>((set, get) => ({
   signOut: async () => {
     const currentUserId = get().user?.id;
     if (supabase && currentUserId && navigator.onLine) {
-      // Release the current user's seat before the auth token is cleared.
+      // Release active shared library seat and campus room leases before clearing auth JWT.
       const { error: releaseError } = await supabase.rpc('release_library_desk', {
         p_expected_user_id: currentUserId,
         p_desk_index: null,
       });
       if (releaseError) console.warn('Shared seat will expire automatically after sign-out:', releaseError.message);
+      await releaseAllActiveCampusTickets();
     }
     if (supabase) {
       const { error } = await supabase.auth.signOut();
