@@ -13,6 +13,17 @@ import {
   evaluateEatingState,
   resolveFoodConfig,
 } from '../campus/foods';
+import {
+  BED_METRICS,
+  SLEEP_BODY_TRANSFORM,
+  SLEEP_JOINT_ANGLES,
+  evaluateDuvetTopY,
+  evaluatePillowHeight,
+  getDuvetCuffGeometry,
+  getDuvetGeometry,
+  getPlushPillowGeometry,
+  stepSleepTransition,
+} from '../campus/sleepPose';
 
 it('anchors activity to the nearby bed while keeping a standing position', () => {
   const room = initialLayout();
@@ -322,4 +333,133 @@ it('rests dining-table hands on tabletop height and bench resting hands onto ben
   expect(palmBottomY).toBeLessThanOrEqual(0.54);
   expect(fingerBottomY).toBeGreaterThanOrEqual(0.495);
   expect(fingerBottomY).toBeLessThanOrEqual(0.525);
+});
+
+it('aligns side-sleeping character on pillow beneath a curved breathable duvet without mattress/blanket clipping', () => {
+  const bed = new THREE.Group();
+  const tilt = new THREE.Group();
+  tilt.position.set(
+    SLEEP_BODY_TRANSFORM.offsetX,
+    SLEEP_BODY_TRANSFORM.offsetY,
+    SLEEP_BODY_TRANSFORM.offsetZ,
+  );
+  tilt.rotation.x = SLEEP_BODY_TRANSFORM.tiltX;
+  const spin = new THREE.Group();
+  spin.rotation.y = SLEEP_BODY_TRANSFORM.sideYaw;
+
+  const torso = new THREE.Group();
+  torso.rotation.set(...SLEEP_JOINT_ANGLES.torsoRot);
+
+  const head = new THREE.Group();
+  head.position.set(0, 1.54, 0);
+  head.rotation.set(...SLEEP_JOINT_ANGLES.headRot);
+  const nose = new THREE.Object3D();
+  nose.position.set(0, -0.022, 0.158);
+  head.add(nose);
+
+  const rightArm = new THREE.Group();
+  rightArm.position.set(0.205, 1.26, 0.02);
+  rightArm.rotation.set(...SLEEP_JOINT_ANGLES.rightArmRot);
+  const rightForearm = new THREE.Group();
+  rightForearm.position.set(0, -0.24, 0);
+  rightForearm.rotation.set(...SLEEP_JOINT_ANGLES.rightForearmRot);
+  const rightHand = new THREE.Group();
+  rightHand.position.set(0, -0.23, 0.01);
+  rightHand.rotation.set(...SLEEP_JOINT_ANGLES.rightHandRot);
+  rightForearm.add(rightHand);
+  rightArm.add(rightForearm);
+
+  const chestMarker = new THREE.Object3D();
+  chestMarker.position.set(0, 1.05, 0);
+  torso.add(head, rightArm, chestMarker);
+
+  const makeLeg = (
+    x: number,
+    legRot: readonly [number, number, number],
+    kneeRot: readonly [number, number, number],
+  ) => {
+    const leg = new THREE.Group();
+    leg.position.set(x, 0.72, 0);
+    leg.rotation.set(...legRot);
+    const knee = new THREE.Group();
+    knee.position.set(0, -0.35, 0);
+    knee.rotation.set(...kneeRot);
+    const foot = new THREE.Object3D();
+    foot.position.set(0, -0.325, 0.09);
+    knee.add(foot);
+    leg.add(knee);
+    spin.add(leg);
+    return { leg, knee, foot };
+  };
+
+  const left = makeLeg(-0.105, SLEEP_JOINT_ANGLES.leftLegRot, SLEEP_JOINT_ANGLES.leftKneeRot);
+  const right = makeLeg(0.105, SLEEP_JOINT_ANGLES.rightLegRot, SLEEP_JOINT_ANGLES.rightKneeRot);
+
+  spin.add(torso);
+  tilt.add(spin);
+  bed.add(tilt);
+  bed.updateMatrixWorld(true);
+
+  const headPos = new THREE.Vector3();
+  const nosePos = new THREE.Vector3();
+  const rHandPos = new THREE.Vector3();
+  const chestPos = new THREE.Vector3();
+  const lKneePos = new THREE.Vector3();
+  const rKneePos = new THREE.Vector3();
+  const lFootPos = new THREE.Vector3();
+  const rFootPos = new THREE.Vector3();
+
+  head.getWorldPosition(headPos);
+  nose.getWorldPosition(nosePos);
+  rightHand.getWorldPosition(rHandPos);
+  chestMarker.getWorldPosition(chestPos);
+  left.knee.getWorldPosition(lKneePos);
+  right.knee.getWorldPosition(rKneePos);
+  left.foot.getWorldPosition(lFootPos);
+  right.foot.getWorldPosition(rFootPos);
+
+  // Head rests cleanly inside the plush pillow zone, clear of headboard, with face open outward & up
+  expect(headPos.z).toBeGreaterThan(BED_METRICS.headboardInnerZ + 0.16);
+  expect(Math.abs(headPos.z - BED_METRICS.pillowCenterZ)).toBeLessThan(BED_METRICS.pillowDepth / 2);
+  expect(headPos.y - 0.16).toBeGreaterThanOrEqual(BED_METRICS.mattressTopY - 0.005);
+  expect(nosePos.x).toBeGreaterThan(headPos.x + 0.06);
+  expect(nosePos.y).toBeGreaterThan(0.88);
+  expect(evaluatePillowHeight(0, 0)).toBeGreaterThan(0.05);
+
+  // Lower right arm rests comfortably beside/under pillow without sinking through mattress
+  expect(rHandPos.y).toBeGreaterThanOrEqual(BED_METRICS.mattressTopY - 0.02);
+  expect(rHandPos.z).toBeLessThan(-0.35);
+
+  // Knees bend distinctly rather than staying rod-straight
+  expect(SLEEP_JOINT_ANGLES.leftKneeRot[0]).toBeGreaterThan(0.4);
+  expect(SLEEP_JOINT_ANGLES.rightKneeRot[0]).toBeGreaterThan(0.35);
+
+  // Covered chest, knees, and feet remain above mattress and smoothly under the curved occupied duvet
+  for (const [pt, radius] of [
+    [chestPos, 0.17],
+    [lKneePos, 0.07],
+    [rKneePos, 0.07],
+    [lFootPos, 0.06],
+    [rFootPos, 0.06],
+  ] as const) {
+    expect(pt.y - radius).toBeGreaterThanOrEqual(BED_METRICS.mattressTopY - 0.03);
+    expect(pt.z).toBeGreaterThan(BED_METRICS.duvetStartZ - 0.08);
+    expect(pt.z).toBeLessThan(BED_METRICS.footboardInnerZ - 0.05);
+    expect(Math.abs(pt.x)).toBeLessThan(BED_METRICS.duvetHalfWidth - 0.12);
+    expect(pt.y + radius).toBeLessThanOrEqual(evaluateDuvetTopY(pt.x, pt.z, true) + 0.01);
+  }
+
+  // Smooth curved pillow, duvet, and turned-down cuff geometries have valid outward normals
+  for (const geo of [getPlushPillowGeometry(), getDuvetGeometry(true), getDuvetCuffGeometry(true)]) {
+    expect(geo.getAttribute('position').count).toBeGreaterThan(100);
+    expect(geo.getAttribute('normal').count).toBe(geo.getAttribute('position').count);
+  }
+  expect(evaluateDuvetTopY(0, 0.25, true)).toBeGreaterThan(evaluateDuvetTopY(0, 0.25, false) + 0.15);
+
+  // Enter & wake sleep transitions blend smoothly between 0 (standing) and 1 (asleep)
+  let blend = 0;
+  for (let i = 0; i < 30; i++) blend = stepSleepTransition(blend, true, 0.016);
+  expect(blend).toBe(1);
+  for (let i = 0; i < 30; i++) blend = stepSleepTransition(blend, false, 0.016);
+  expect(blend).toBe(0);
 });

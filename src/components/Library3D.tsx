@@ -98,6 +98,7 @@ import {
   evaluateEatingState,
   resolveFoodConfig,
 } from '../campus/foods';
+import { SLEEP_JOINT_ANGLES } from '../campus/sleepPose';
 import VirtualJoystick, { type JoystickState } from './VirtualJoystick';
 import CharacterCustomizer from './CharacterCustomizer';
 import {
@@ -938,6 +939,8 @@ export function StudentCharacter({
   const rightHandRef = useRef<THREE.Group>(null);
   const leftLegRef = useRef<THREE.Group>(null);
   const rightLegRef = useRef<THREE.Group>(null);
+  const leftKneeRef = useRef<THREE.Group>(null);
+  const rightKneeRef = useRef<THREE.Group>(null);
   const leftEyeRef = useRef<THREE.Group>(null);
   const rightEyeRef = useRef<THREE.Group>(null);
   const mouthMeshRef = useRef<THREE.Mesh>(null);
@@ -1044,6 +1047,7 @@ export function StudentCharacter({
     }
 
     if (headRef.current) {
+      headRef.current.rotation.y = 0;
       headRef.current.rotation.z = Math.sin(t * 0.7) * (seated ? 0.015 : 0.022);
       headRef.current.rotation.x = seated
         ? !activity || activity === 'study'
@@ -1183,26 +1187,46 @@ export function StudentCharacter({
     }
 
     if (torsoRef.current) {
-      torsoRef.current.rotation.x = seatedLeanX;
+      torsoRef.current.rotation.set(seatedLeanX, 0, 0);
+      torsoRef.current.scale.set(1, 1, 1);
     }
 
     if (activity === 'sleep') {
+      const breath = 0.5 - 0.5 * Math.cos(t * 1.35);
+      if (torsoRef.current) {
+        torsoRef.current.rotation.set(...SLEEP_JOINT_ANGLES.torsoRot);
+        torsoRef.current.scale.set(1 + breath * 0.024, 1, 1 + breath * 0.045);
+      }
       if (leftArmRef.current) {
-        leftArmRef.current.rotation.set(0.06, 0, 0.08);
+        leftArmRef.current.rotation.set(
+          SLEEP_JOINT_ANGLES.leftArmRot[0] - breath * 0.022,
+          SLEEP_JOINT_ANGLES.leftArmRot[1],
+          SLEEP_JOINT_ANGLES.leftArmRot[2] + breath * 0.014
+        );
       }
       if (rightArmRef.current) {
-        rightArmRef.current.rotation.set(0.06, 0, -0.08);
+        rightArmRef.current.rotation.set(...SLEEP_JOINT_ANGLES.rightArmRot);
       }
-      if (leftForearmRef.current) leftForearmRef.current.rotation.set(-0.08, 0, 0);
-      if (rightForearmRef.current) rightForearmRef.current.rotation.set(-0.08, 0, 0);
-      if (leftHandRef.current) leftHandRef.current.rotation.set(0, 0, 0);
-      if (rightHandRef.current) rightHandRef.current.rotation.set(0, 0, 0);
+      if (leftForearmRef.current) {
+        leftForearmRef.current.rotation.set(...SLEEP_JOINT_ANGLES.leftForearmRot);
+      }
+      if (rightForearmRef.current) {
+        rightForearmRef.current.rotation.set(...SLEEP_JOINT_ANGLES.rightForearmRot);
+      }
+      if (leftHandRef.current) leftHandRef.current.rotation.set(...SLEEP_JOINT_ANGLES.leftHandRot);
+      if (rightHandRef.current) rightHandRef.current.rotation.set(...SLEEP_JOINT_ANGLES.rightHandRot);
+      if (mouthMeshRef.current) {
+        mouthMeshRef.current.scale.set(0.86, 0.78, 1.02);
+      }
       if (headRef.current) {
-        headRef.current.rotation.x = 0.05;
-        headRef.current.rotation.z = Math.sin(t * 0.6) * 0.03;
+        headRef.current.rotation.set(
+          SLEEP_JOINT_ANGLES.headRot[0] + breath * 0.014,
+          SLEEP_JOINT_ANGLES.headRot[1],
+          SLEEP_JOINT_ANGLES.headRot[2]
+        );
       }
       if (bodyRef.current) {
-        bodyRef.current.position.y = localBodyY + Math.sin(t * 1.35) * 0.008;
+        bodyRef.current.position.y = localBodyY;
       }
     } else if (activity === 'eat') {
       const cfg = resolveFoodConfig(food);
@@ -1376,11 +1400,24 @@ export function StudentCharacter({
       if (headRef.current) headRef.current.rotation.x = 0.2 + Math.sin(t * 0.7) * 0.025;
     }
     if (activity === 'rest' && headRef.current) headRef.current.rotation.x = -0.08 + 0.03 * Math.sin(t);
-    if (leftLegRef.current) {
-      leftLegRef.current.rotation.x = seated ? -Math.PI / 2 : Math.sin(step) * 0.52 * walkAmount;
-    }
-    if (rightLegRef.current) {
-      rightLegRef.current.rotation.x = seated ? -Math.PI / 2 : -Math.sin(step) * 0.52 * walkAmount;
+    if (activity === 'sleep') {
+      if (leftLegRef.current) leftLegRef.current.rotation.set(...SLEEP_JOINT_ANGLES.leftLegRot);
+      if (rightLegRef.current) rightLegRef.current.rotation.set(...SLEEP_JOINT_ANGLES.rightLegRot);
+      if (leftKneeRef.current) leftKneeRef.current.rotation.set(...SLEEP_JOINT_ANGLES.leftKneeRot);
+      if (rightKneeRef.current) rightKneeRef.current.rotation.set(...SLEEP_JOINT_ANGLES.rightKneeRot);
+    } else {
+      if (leftLegRef.current) {
+        leftLegRef.current.rotation.set(seated ? -Math.PI / 2 : Math.sin(step) * 0.52 * walkAmount, 0, 0);
+      }
+      if (rightLegRef.current) {
+        rightLegRef.current.rotation.set(seated ? -Math.PI / 2 : -Math.sin(step) * 0.52 * walkAmount, 0, 0);
+      }
+      if (leftKneeRef.current) {
+        leftKneeRef.current.rotation.set(seated ? Math.PI / 2 : 0, 0, 0);
+      }
+      if (rightKneeRef.current) {
+        rightKneeRef.current.rotation.set(seated ? Math.PI / 2 : 0, 0, 0);
+      }
     }
   });
 
@@ -1486,7 +1523,11 @@ export function StudentCharacter({
       position={[side === 'left' ? -0.105 : 0.105, hipY, seatedOffsetZ]}
     >
       <mesh geometry={assets.thighGeo} material={trouserMaterial} position={[0, -0.17, 0]} castShadow />
-      <group position={[0, -0.35, 0]} rotation={seated ? [Math.PI / 2, 0, 0] : [0, 0, 0]}>
+      <group
+        ref={side === 'left' ? leftKneeRef : rightKneeRef}
+        position={[0, -0.35, 0]}
+        rotation={seated ? [Math.PI / 2, 0, 0] : [0, 0, 0]}
+      >
         <mesh
           geometry={seated ? assets.shinSeatedGeo : assets.shinStandingGeo}
           material={trouserMaterial}

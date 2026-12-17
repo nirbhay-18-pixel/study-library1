@@ -7,6 +7,14 @@ import { FacadeSignboard } from '../components/FacadeSignboard';
 import { Batches, kit } from './Scenery';
 import { catalog, type Item, type Layout } from './catalog';
 import { FoodMesh, evaluateEatingState, resolveFoodConfig } from './foods';
+import {
+  BED_METRICS,
+  getDuvetCuffGeometry,
+  getDuvetGeometry,
+  getDuvetThrowGeometry,
+  getPlushPillowGeometry,
+  getThrowCushionGeometry,
+} from './sleepPose';
 import type { Peer } from './useNetwork';
 
 function furnish(k: ReturnType<typeof kit>, { kind, x, z, turn }: Item, lightsOff = false) {
@@ -97,12 +105,8 @@ function furnish(k: ReturnType<typeof kit>, { kind, x, z, turn }: Item, lightsOf
     piece(0, 0.74, -d / 2 + 0.16, w - 0.22, 0.72, 0.05, oak);
     piece(0, 0.34, d / 2 - 0.07, w, 0.48, 0.12, walnut);
     piece(0, 0.56, 0, w - 0.08, 0.24, d - 0.24, cream);
-    for (const s of [-1, 1]) {
-      piece(s * 0.36, 0.74, -0.78, 0.58, 0.16, 0.44, '#fffdf7');
-    }
-    piece(0, 0.7, 0.36, w - 0.06, 0.14, 1.46, sage);
-    piece(0, 0.78, -0.34, w - 0.06, 0.06, 0.18, '#9fd5c6');
-    piece(0, 0.76, 0.72, w - 0.04, 0.04, 0.38, coral);
+    // Crisp flush bottom fitted sheet only; soft curved pillows & duvet render via BedBedding / SleepBlanket
+    piece(0, 0.682, 0.02, w - 0.1, 0.008, d - 0.3, '#faf5ea');
   } else if (kind === 'sofa') {
     for (const sx of [-1.05, 1.05])
       for (const sz of [-0.42, 0.42]) piece(sx, 0.08, sz, 0.1, 0.16, 0.1, walnut);
@@ -155,30 +159,102 @@ function furnish(k: ReturnType<typeof kit>, { kind, x, z, turn }: Item, lightsOf
   }
 }
 
+function DuvetLayers({ occupied }: { occupied: boolean }) {
+  const duvetGeo = useMemo(() => getDuvetGeometry(occupied), [occupied]);
+  const cuffGeo = useMemo(() => getDuvetCuffGeometry(occupied), [occupied]);
+  const throwGeo = useMemo(() => getDuvetThrowGeometry(occupied), [occupied]);
+  return (
+    <>
+      <mesh geometry={duvetGeo} castShadow receiveShadow>
+        <meshStandardMaterial color="#1d7d78" roughness={0.86} />
+      </mesh>
+      <mesh geometry={cuffGeo} castShadow receiveShadow>
+        <meshStandardMaterial color="#f8fafc" roughness={0.84} />
+      </mesh>
+      <mesh geometry={throwGeo} castShadow receiveShadow>
+        <meshStandardMaterial color="#df6a52" roughness={0.9} />
+      </mesh>
+    </>
+  );
+}
+
 /**
- * Quilted duvet + cozy fold + subtle breathing motion shown whenever a student
- * sleeps in bed, tucking the body warmly up to the shoulders like Talking Tom.
+ * Plush curved pillow + twin accent cushions + unoccupied rounded duvet rendered
+ * cleanly per bed so occupied beds hand off seamlessly to SleepBlanket.
  */
-export function SleepBlanket() {
+function BedBedding({
+  bed,
+  localSleepItemId,
+  peersRef,
+}: {
+  bed: Item;
+  localSleepItemId?: string;
+  peersRef?: MutableRefObject<Map<string, Peer>>;
+}) {
+  const flatDuvetRef = useRef<Group>(null);
+  const pillowGeo = useMemo(() => getPlushPillowGeometry(), []);
+  const cushionGeo = useMemo(() => getThrowCushionGeometry(), []);
+  const yaw = (bed.turn * Math.PI) / 2;
+
+  useFrame(() => {
+    if (!flatDuvetRef.current) return;
+    let occupied = localSleepItemId === bed.id;
+    if (!occupied && peersRef) {
+      const now = Date.now();
+      for (const peer of peersRef.current.values()) {
+        if (now - peer.seen < 65_000 && peer.activity === 'sleep' && peer.item === bed.id) {
+          occupied = true;
+          break;
+        }
+      }
+    }
+    flatDuvetRef.current.visible = !occupied;
+  });
+
+  return (
+    <group position={[bed.x, 0, bed.z]} rotation-y={yaw}>
+      <mesh
+        geometry={pillowGeo}
+        position={[0, BED_METRICS.mattressTopY, BED_METRICS.pillowCenterZ]}
+        castShadow
+        receiveShadow
+      >
+        <meshStandardMaterial color="#fffdf8" roughness={0.9} />
+      </mesh>
+      {([-1, 1] as const).map((side) => (
+        <mesh
+          key={side}
+          geometry={cushionGeo}
+          position={[side * 0.49, BED_METRICS.mattressTopY + 0.015, -0.92]}
+          rotation-x={0.28}
+          castShadow
+          receiveShadow
+        >
+          <meshStandardMaterial color={side < 0 ? '#df6a52' : '#216f6d'} roughness={0.9} />
+        </mesh>
+      ))}
+      <group ref={flatDuvetRef} position={[0, BED_METRICS.mattressTopY, 0]}>
+        <DuvetLayers occupied={false} />
+      </group>
+    </group>
+  );
+}
+
+/**
+ * Contoured soft rounded duvet + rolled collar fold anchored strictly at the mattress
+ * top (y = 0.68) with subtle looping breathing motion synced to the sleeping chest.
+ */
+export function SleepBlanket({ revealRef }: { revealRef?: MutableRefObject<number> }) {
   const quiltRef = useRef<Group>(null);
   useFrame(({ clock }) => {
     if (!quiltRef.current) return;
-    quiltRef.current.scale.y = 1 + Math.sin(clock.elapsedTime * 1.35) * 0.032;
+    const reveal = revealRef ? revealRef.current : 1;
+    const breath = 0.5 - 0.5 * Math.cos(clock.elapsedTime * 1.35);
+    quiltRef.current.scale.y = 0.72 + 0.28 * reveal + breath * 0.048 * reveal;
   });
   return (
-    <group ref={quiltRef} position={[0, 0.82, 0.35]}>
-      <mesh position={[0, 0, 0]} castShadow receiveShadow>
-        <boxGeometry args={[1.38, 0.34, 1.56]} />
-        <meshStandardMaterial color="#1d7d78" roughness={0.86} />
-      </mesh>
-      <mesh position={[0, 0.04, -0.78]} castShadow>
-        <boxGeometry args={[1.4, 0.32, 0.22]} />
-        <meshStandardMaterial color="#f8fafc" roughness={0.82} />
-      </mesh>
-      <mesh position={[0, 0.18, 0.08]}>
-        <boxGeometry args={[1.34, 0.03, 1.1]} />
-        <meshStandardMaterial color="#2a948e" roughness={0.88} />
-      </mesh>
+    <group ref={quiltRef} position={[0, BED_METRICS.mattressTopY, 0]}>
+      <DuvetLayers occupied />
     </group>
   );
 }
@@ -455,11 +531,13 @@ function InteriorDoors({
 export const Interior = memo(function Interior({
   layout,
   lightsOff = false,
+  localSleepItemId,
   doorOpenRef,
   peersRef,
 }: {
   layout: Layout;
   lightsOff?: boolean;
+  localSleepItemId?: string;
   doorOpenRef?: MutableRefObject<boolean>;
   peersRef?: MutableRefObject<Map<string, Peer>>;
 }) {
@@ -538,7 +616,8 @@ export const Interior = memo(function Interior({
     return b;
   }, [w, d, items, lightsOff]);
 
-  const bedItem = items.find((i) => i.kind === 'bed');
+  const bedItems = useMemo(() => items.filter((i) => i.kind === 'bed'), [items]);
+  const bedItem = bedItems[0];
 
   return (
     <>
@@ -560,6 +639,14 @@ export const Interior = memo(function Interior({
         />
       )}
       <Batches parts={k.parts} />
+      {bedItems.map((bed) => (
+        <BedBedding
+          key={bed.id}
+          bed={bed}
+          localSleepItemId={localSleepItemId}
+          peersRef={peersRef}
+        />
+      ))}
       <InteriorDoors length={d} doorOpenRef={doorOpenRef} peersRef={peersRef} />
     </>
   );

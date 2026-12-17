@@ -49,6 +49,7 @@ import { Directory, RoomInfo } from './Directory';
 import { admit, loungeId, rpc, type Room, type TV, type Visit } from './rooms';
 import { catalog, initialLayout, bounds, type Layout } from './catalog';
 import { Interior, Screen, ServedDish, SleepBlanket } from './Interior';
+import { SLEEP_BODY_TRANSFORM, stepSleepTransition } from './sleepPose';
 import './campus.css';
 
 const DEFAULT_OUTDOOR_CAMERA: CameraViewState = { yaw: 0, pitch: 0.36, distance: 5.8 };
@@ -120,6 +121,11 @@ function Walker({
 }) {
   const profile = useAuthStore((s) => s.profile);
   const group = useRef<T.Group>(null!);
+  const sleepTiltRef = useRef<T.Group>(null);
+  const sleepSpinRef = useRef<T.Group>(null);
+  const sleepBlendRef = useRef(0);
+  const sleepRevealRef = useRef(0);
+  const wakingGlideRef = useRef(false);
   const moving = useRef(false);
   const last = useRef(-1);
   const autoEnteredRef = useRef(false);
@@ -127,6 +133,7 @@ function Walker({
   const autoOpenedPlazaRef = useRef<[boolean, boolean]>([false, false]);
   const autoOpenedRoomRef = useRef(false);
   const body = transform(p, pose);
+  const wasSleepingRef = useRef(body.sleeping);
   const focusPointRef = useRef(
     resolveCampusCameraFocus({
       x: body.x,
@@ -252,13 +259,56 @@ function Walker({
     moving.current = p.moving = manualInput || autoMoving;
 
     const nextBody = transform(p, pose);
+    const prevSleeping = wasSleepingRef.current;
+    wasSleepingRef.current = nextBody.sleeping;
+    if (prevSleeping && !nextBody.sleeping) {
+      wakingGlideRef.current = true;
+    }
+
+    sleepBlendRef.current = stepSleepTransition(sleepBlendRef.current, nextBody.sleeping, dt);
+    const rawSleep = sleepBlendRef.current;
+    const easedSleep = rawSleep * rawSleep * (3 - 2 * rawSleep);
+    sleepRevealRef.current = T.MathUtils.clamp((easedSleep - 0.15) / 0.85, 0, 1);
+
+    if (sleepTiltRef.current) {
+      sleepTiltRef.current.position.set(
+        SLEEP_BODY_TRANSFORM.offsetX * easedSleep,
+        SLEEP_BODY_TRANSFORM.offsetY * easedSleep,
+        SLEEP_BODY_TRANSFORM.offsetZ * easedSleep,
+      );
+      sleepTiltRef.current.rotation.x = SLEEP_BODY_TRANSFORM.tiltX * easedSleep;
+    }
+    if (sleepSpinRef.current) {
+      sleepSpinRef.current.rotation.y = SLEEP_BODY_TRANSFORM.sideYaw * easedSleep;
+    }
+
     const elevation = out
       ? getCampusElevation(nextBody.x, nextBody.z)
       : getInteriorDoorElevation(nextBody.x, nextBody.z, world.length);
-    const prevY = group.current.position.y;
-    const smoothY = prevY + (elevation - prevY) * Math.min(1, dt * 18);
-    group.current.position.set(nextBody.x, Math.abs(elevation - smoothY) < 0.004 ? elevation : smoothY, nextBody.z);
-    group.current.rotation.y = nextBody.yaw;
+    const prevPos = group.current.position;
+    const smoothY = prevPos.y + (elevation - prevPos.y) * Math.min(1, dt * 18);
+    const nextY = Math.abs(elevation - smoothY) < 0.004 ? elevation : smoothY;
+
+    if (nextBody.sleeping || (wakingGlideRef.current && !manualInput)) {
+      const distXZ = Math.hypot(nextBody.x - prevPos.x, nextBody.z - prevPos.z);
+      if (!nextBody.sleeping && distXZ < 0.025 && rawSleep < 0.02) {
+        wakingGlideRef.current = false;
+        group.current.position.set(nextBody.x, nextY, nextBody.z);
+        group.current.rotation.y = nextBody.yaw;
+      } else {
+        const glideBlend = distXZ > 3 ? 1 : 1 - Math.exp(-dt * 12);
+        group.current.position.set(
+          prevPos.x + (nextBody.x - prevPos.x) * glideBlend,
+          nextY,
+          prevPos.z + (nextBody.z - prevPos.z) * glideBlend,
+        );
+        group.current.rotation.y += shortestAngleDelta(group.current.rotation.y, nextBody.yaw) * glideBlend;
+      }
+    } else {
+      wakingGlideRef.current = false;
+      group.current.position.set(nextBody.x, nextY, nextBody.z);
+      group.current.rotation.y = nextBody.yaw;
+    }
 
     const nextFocus = resolveCampusCameraFocus({
       x: nextBody.x,
@@ -347,24 +397,23 @@ function Walker({
         <ServedDish item={pose.item} food={food || 'Rice bowl'} foodAt={foodAt} />
       )}
       <group ref={group}>
-        <group
-          position={body.sleeping ? [0, 0.78, 0.88] : [0, 0, 0]}
-          rotation-x={body.sleeping ? -Math.PI / 2 : 0}
-        >
-          <StudentCharacter
-            activity={pose?.action}
-            food={food}
-            foodAt={foodAt}
-            seated={body.seated}
-            isStudying={pose?.action === 'study'}
-            assets={assets}
-            walking={!body.sleeping}
-            remoteMovingRef={moving}
-            color={profile?.avatarColor || '#10b981'}
-            appearance={profile?.avatarAppearance}
-          />
+        <group ref={sleepTiltRef}>
+          <group ref={sleepSpinRef}>
+            <StudentCharacter
+              activity={pose?.action}
+              food={food}
+              foodAt={foodAt}
+              seated={body.seated}
+              isStudying={pose?.action === 'study'}
+              assets={assets}
+              walking={!body.sleeping}
+              remoteMovingRef={moving}
+              color={profile?.avatarColor || '#10b981'}
+              appearance={profile?.avatarAppearance}
+            />
+          </group>
         </group>
-        {body.sleeping && <SleepBlanket />}
+        {body.sleeping && <SleepBlanket revealRef={sleepRevealRef} />}
       </group>
     </>
   );
@@ -549,6 +598,9 @@ export default function Campus({
     setLightsOff(false);
     notify('');
     ensureStandSpotClear();
+    if (activePose.action === 'sleep' && activePose.item) {
+      p.yaw = Math.atan2(p.x - activePose.item.x, p.z - activePose.item.z);
+    }
     if (activePose.item && visit && activePose.action !== 'watch') {
       const shouldQuitConsole = activePose.action === 'play' && !visit.room.game?.winner;
       if (activePose.action !== 'play' || shouldQuitConsole) {
@@ -1116,6 +1168,7 @@ export default function Campus({
               <Interior
                 layout={layout}
                 lightsOff={lightsOff}
+                localSleepItemId={pose?.action === 'sleep' ? pose.item?.id : undefined}
                 doorOpenRef={roomDoorOpenRef}
                 peersRef={network.peers}
               />

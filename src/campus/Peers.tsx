@@ -6,6 +6,7 @@ import { shortestAngleDelta } from '../utils/mobileControls';
 import { transform } from './activities';
 import type { Layout } from './catalog';
 import { ServedDish, SleepBlanket } from './Interior';
+import { SLEEP_BODY_TRANSFORM, stepSleepTransition } from './sleepPose';
 import type { Peer } from './useNetwork';
 import { findCampusBench, getCampusElevation, type Point } from './world';
 type Props = {
@@ -15,6 +16,10 @@ type Props = {
 };
 function Student({ peers, assets, layout, id, full }: { id: string; full: boolean } & Props) {
   const group = useRef<T.Group>(null!);
+  const sleepTiltRef = useRef<T.Group>(null);
+  const sleepSpinRef = useRef<T.Group>(null);
+  const sleepBlendRef = useRef(0);
+  const sleepRevealRef = useRef(0);
   const moving = useRef(false);
   const [view, set] = useState(peers.current.get(id));
   useLayoutEffect(() => {
@@ -25,6 +30,10 @@ function Student({ peers, assets, layout, id, full }: { id: string; full: boolea
     const y = layout ? 0 : getCampusElevation(x, z);
     group.current.position.set(x, y, z);
     group.current.rotation.y = yaw;
+    if (f.activity === 'sleep') {
+      sleepBlendRef.current = 1;
+      sleepRevealRef.current = 1;
+    }
     // Seed initial position only when a peer entity first mounts.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [id]);
@@ -42,16 +51,32 @@ function Student({ peers, assets, layout, id, full }: { id: string; full: boolea
     )
       set(f);
     const item = layout ? layout.items.find((i) => i.id === f.item) : findCampusBench(f.item);
-    const { x, z, yaw } = transform(f, f.activity ? { action: f.activity, item } : null);
-    const targetY = layout ? 0 : getCampusElevation(x, z);
+    const next = transform(f, f.activity ? { action: f.activity, item } : null);
+    const targetY = layout ? 0 : getCampusElevation(next.x, next.z);
     const g = group.current;
-    const d = Math.hypot(g.position.x - x, g.position.z - z);
+    const d = Math.hypot(g.position.x - next.x, g.position.z - next.z);
     const blend = d > 3 ? 1 : 1 - Math.exp(-Math.min(dt, 0.25) * 12);
-    g.position.x += (x - g.position.x) * blend;
+    g.position.x += (next.x - g.position.x) * blend;
     g.position.y += (targetY - g.position.y) * blend;
-    g.position.z += (z - g.position.z) * blend;
-    g.rotation.y += shortestAngleDelta(g.rotation.y, yaw) * blend;
+    g.position.z += (next.z - g.position.z) * blend;
+    g.rotation.y += shortestAngleDelta(g.rotation.y, next.yaw) * blend;
     moving.current = f.moving && Date.now() - f.seen < 600;
+
+    sleepBlendRef.current = stepSleepTransition(sleepBlendRef.current, Boolean(next.sleeping), dt);
+    const raw = sleepBlendRef.current;
+    const eased = raw * raw * (3 - 2 * raw);
+    sleepRevealRef.current = Math.max(0, Math.min(1, (eased - 0.15) / 0.85));
+    if (sleepTiltRef.current) {
+      sleepTiltRef.current.position.set(
+        SLEEP_BODY_TRANSFORM.offsetX * eased,
+        SLEEP_BODY_TRANSFORM.offsetY * eased,
+        SLEEP_BODY_TRANSFORM.offsetZ * eased,
+      );
+      sleepTiltRef.current.rotation.x = SLEEP_BODY_TRANSFORM.tiltX * eased;
+    }
+    if (sleepSpinRef.current) {
+      sleepSpinRef.current.rotation.y = SLEEP_BODY_TRANSFORM.sideYaw * eased;
+    }
   });
   const sleeping = view?.activity === 'sleep';
   const eating = view?.activity === 'eat';
@@ -69,31 +94,33 @@ function Student({ peers, assets, layout, id, full }: { id: string; full: boolea
       <group ref={group}>
         {view && (
           <>
-            <group position={sleeping ? [0, 0.78, 0.88] : [0, 0, 0]} rotation-x={sleeping ? -Math.PI / 2 : 0}>
-              {full ? (
-                <StudentCharacter
-                  walking={!sleeping}
-                  activity={view.activity}
-                  food={view.food}
-                  foodAt={view.foodAt}
-                  assets={assets}
-                  color={view.color}
-                  remoteMovingRef={moving}
-                  seated={seated}
-                  isStudying={view.activity === 'study'}
-                />
-              ) : (
-                <mesh position-y={seated ? 0.85 : 1}>
-                  <capsuleGeometry args={[0.26, seated ? 0.44 : 0.92, 3, 6]} />
-                  <meshStandardMaterial color={view.color} />
-                </mesh>
-              )}
+            <group ref={sleepTiltRef}>
+              <group ref={sleepSpinRef}>
+                {full ? (
+                  <StudentCharacter
+                    walking={!sleeping}
+                    activity={view.activity}
+                    food={view.food}
+                    foodAt={view.foodAt}
+                    assets={assets}
+                    color={view.color}
+                    remoteMovingRef={moving}
+                    seated={seated}
+                    isStudying={view.activity === 'study'}
+                  />
+                ) : (
+                  <mesh position-y={seated ? 0.85 : 1}>
+                    <capsuleGeometry args={[0.26, seated ? 0.44 : 0.92, 3, 6]} />
+                    <meshStandardMaterial color={view.color} />
+                  </mesh>
+                )}
+              </group>
             </group>
-            {sleeping && <SleepBlanket />}
+            {sleeping && <SleepBlanket revealRef={sleepRevealRef} />}
             {full && (
               <SpriteLabel
                 text={view.name + (view.activity ? ' · ' + view.activity : '')}
-                position={[0, sleeping ? 1.45 : 2, 0]}
+                position={[0, sleeping ? 1.38 : 2, 0]}
                 width={2.5}
                 height={0.75}
               />
