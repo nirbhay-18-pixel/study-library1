@@ -15,6 +15,7 @@ export const BED_METRICS = {
   pillowHeight: 0.115,
   pillowDepth: 0.46,
   duvetStartZ: -0.44,
+  occupiedDuvetStartZ: -0.54,
   duvetEndZ: 1.04,
   duvetHalfWidth: 0.775,
 } as const;
@@ -27,30 +28,29 @@ export const BED_METRICS = {
 export const SLEEP_BODY_TRANSFORM = {
   offsetX: -0.04,
   offsetY: 0.855,
-  offsetZ: 0.8,
+  offsetZ: 0.85,
   tiltX: -Math.PI / 2,
   sideYaw: 1.02,
 } as const;
 
 /**
- * Cozy curled side-sleep joint configuration for StudentCharacter.
- * Right arm (lower/mattress side) rests softly curled forward onto the pillow beside the cheek;
- * left arm (upper side) tucks comfortably inside along the side under the raised duvet (never intersecting the cuff);
- * both knees curl lightly forward while resting close to the mattress well inside blanket loft.
+ * Relaxed, nearly straight side-sleeping joint configuration for StudentCharacter.
+ * Both arms rest naturally along the body under the duvet with straight palms aligned to the forearms;
+ * legs are nearly straight with only a subtle natural knee bend, keeping the silhouette smooth and compact.
  */
 export const SLEEP_JOINT_ANGLES = {
   torsoRot: [-0.035, 0, 0.02] as readonly [number, number, number],
   headRot: [0.06, -0.16, -0.03] as readonly [number, number, number],
-  leftArmRot: [-0.24, 0.06, 0.1] as readonly [number, number, number],
-  leftForearmRot: [-0.36, 0.04, 0.2] as readonly [number, number, number],
-  leftHandRot: [0.08, 0, 0] as readonly [number, number, number],
-  rightArmRot: [-1.42, -0.32, -0.14] as readonly [number, number, number],
-  rightForearmRot: [-1.05, 0.12, 0.26] as readonly [number, number, number],
-  rightHandRot: [0.16, 0, 0] as readonly [number, number, number],
-  leftLegRot: [-0.34, 0, 0.24] as readonly [number, number, number],
-  leftKneeRot: [0.54, 0, 0] as readonly [number, number, number],
-  rightLegRot: [-0.24, 0, 0.06] as readonly [number, number, number],
-  rightKneeRot: [0.42, 0, 0] as readonly [number, number, number],
+  leftArmRot: [-0.1, 0.02, 0.06] as readonly [number, number, number],
+  leftForearmRot: [-0.1, 0.02, 0] as readonly [number, number, number],
+  leftHandRot: [Math.PI / 2 - 0.05, 0, 0] as readonly [number, number, number],
+  rightArmRot: [-0.3, 0, 0] as readonly [number, number, number],
+  rightForearmRot: [-0.1, 0, 0] as readonly [number, number, number],
+  rightHandRot: [Math.PI / 2 - 0.05, 0, 0] as readonly [number, number, number],
+  leftLegRot: [-0.06, 0, 0.03] as readonly [number, number, number],
+  leftKneeRot: [0.07, 0, 0] as readonly [number, number, number],
+  rightLegRot: [-0.03, 0, -0.02] as readonly [number, number, number],
+  rightKneeRot: [0.05, 0, 0] as readonly [number, number, number],
 } as const;
 
 function clamp01(value: number): number {
@@ -91,28 +91,126 @@ export function evaluatePillowHeight(lx: number, lz: number): number {
   return Math.max(0.004, BED_METRICS.pillowHeight * arch - cradleDip * arch - centerCrease * arch);
 }
 
+type DuvetCurvePoint = readonly [number, number];
+
+/**
+ * Shape-preserving cubic Hermite (PCHIP) curve through monotone knots.
+ * Keeps the occupied duvet surface C1-smooth along z without overshoot.
+ */
+function buildSmoothCurve(
+  points: readonly DuvetCurvePoint[],
+  zeroEndSlopes: boolean
+): (x: number) => number {
+  const n = points.length;
+  const xs = points.map((p) => p[0]);
+  const ys = points.map((p) => p[1]);
+  const h: number[] = [];
+  const d: number[] = [];
+  for (let i = 0; i < n - 1; i++) {
+    h.push(xs[i + 1] - xs[i]);
+    d.push((ys[i + 1] - ys[i]) / h[i]);
+  }
+  const m = new Array<number>(n).fill(0);
+  m[0] = zeroEndSlopes ? 0 : d[0];
+  for (let i = 1; i < n - 1; i++) {
+    if (d[i - 1] * d[i] <= 0) {
+      m[i] = 0;
+    } else {
+      const w1 = 2 * h[i] + h[i - 1];
+      const w2 = h[i] + 2 * h[i - 1];
+      m[i] = (w1 + w2) / (w1 / d[i - 1] + w2 / d[i]);
+    }
+  }
+  m[n - 1] = zeroEndSlopes ? 0 : d[n - 2];
+
+  return (x: number) => {
+    if (x <= xs[0]) return ys[0] + m[0] * (x - xs[0]);
+    if (x >= xs[n - 1]) return ys[n - 1] + m[n - 1] * (x - xs[n - 1]);
+    let i = 0;
+    while (i < n - 2 && x > xs[i + 1]) i++;
+    const t = (x - xs[i]) / h[i];
+    const t2 = t * t;
+    const t3 = t2 * t;
+    const h00 = 2 * t3 - 3 * t2 + 1;
+    const h10 = t3 - 2 * t2 + t;
+    const h01 = -2 * t3 + 3 * t2;
+    const h11 = t3 - t2;
+    return (
+      h00 * ys[i] + h10 * h[i] * m[i] + h01 * ys[i + 1] + h11 * h[i] * m[i + 1]
+    );
+  };
+}
+
+// Occupied duvet contour: one soft localized mound draped over the side-sleeper's
+// real silhouette (shoulder, upper arm, torso, hip/legs, feet) on top of the flat
+// bedcover base. Widths are asymmetric around a gently curving crest line.
+const OCCUPIED_MOUND_SHAPE = 2.6;
+const OCCUPIED_MOUND_AMPLITUDE = buildSmoothCurve(
+  [
+    [-0.54, 0.265], [-0.52, 0.285], [-0.5, 0.31], [-0.46, 0.338], [-0.42, 0.382],
+    [-0.34, 0.387], [-0.2, 0.387], [-0.06, 0.383], [0.05, 0.376], [0.14, 0.362],
+    [0.22, 0.315], [0.32, 0.288], [0.5, 0.283], [0.62, 0.29], [0.68, 0.315],
+    [0.72, 0.35], [0.75, 0.378], [0.8, 0.382], [0.84, 0.38], [0.88, 0.355],
+    [0.92, 0.295], [0.96, 0.19], [1.0, 0.07], [1.04, 0],
+  ],
+  true
+);
+const OCCUPIED_MOUND_CENTER_X = buildSmoothCurve(
+  [
+    [-0.54, -0.09], [-0.5, -0.1], [-0.44, -0.12], [-0.38, -0.145], [-0.28, -0.145],
+    [-0.16, -0.13], [-0.06, -0.11], [0.04, -0.09], [0.14, -0.08], [0.24, -0.08],
+    [0.6, -0.08], [0.68, -0.05], [0.74, 0], [0.78, 0.02], [0.86, 0.04], [1.04, 0.04],
+  ],
+  false
+);
+const OCCUPIED_MOUND_LEFT_WIDTH = buildSmoothCurve(
+  [
+    [-0.54, 0.17], [-0.48, 0.185], [-0.42, 0.19], [-0.28, 0.19], [-0.1, 0.185],
+    [0.1, 0.19], [0.24, 0.2], [0.6, 0.19], [0.76, 0.22], [0.84, 0.25],
+    [0.9, 0.25], [1.04, 0.24],
+  ],
+  false
+);
+const OCCUPIED_MOUND_RIGHT_WIDTH = buildSmoothCurve(
+  [
+    [-0.54, 0.19], [-0.48, 0.22], [-0.44, 0.25], [-0.4, 0.27], [-0.34, 0.28],
+    [-0.24, 0.275], [-0.12, 0.27], [0, 0.275], [0.08, 0.28], [0.14, 0.27],
+    [0.22, 0.24], [0.6, 0.2], [0.78, 0.2], [0.86, 0.23], [0.92, 0.23],
+    [1.04, 0.22],
+  ],
+  false
+);
+
 /**
  * Evaluates the outer surface Y in bed world-space for the curved duvet.
- * When `occupied` is true, creates a soft raised contour over the side-sleeping body
- * (torso, hips, slightly bent knees, and feet) with draped mattress sides and subtle fabric folds.
+ * When `occupied` is true, layers one smooth localized body mound over the soft
+ * flat-bedcover base so the side sleeper stays fully covered with rounded, natural
+ * slopes from shoulder to feet and no plateau, notches or abrupt hem walls.
  */
 export function evaluateDuvetTopY(x: number, z: number, occupied = true): number {
-  const { duvetHalfWidth, duvetStartZ, duvetEndZ, mattressTopY } = BED_METRICS;
-  const ux = clamp01(Math.abs(x) / duvetHalfWidth);
-  const length = duvetEndZ - duvetStartZ;
-  const vz = clamp01((z - duvetStartZ) / length);
-
-  const neckDip = Math.exp(-(((x + 0.04) / 0.24) ** 2)) * 0.03;
-  const effectiveVz = clamp01((z - (duvetStartZ + neckDip)) / Math.max(0.2, length - neckDip));
-
-  const sideEnvelope = Math.pow(Math.max(0, 1 - Math.pow(ux, 2.8)), 0.56);
-  const headRoll = smoothstep01(effectiveVz / 0.065);
-  const footRoll = smoothstep01((1 - vz) / 0.1);
-
-  // Subtle overhanging side drop onto mattress flanks (stays cleanly above bed frame y=0.46)
-  const overhangDrop = ux > 0.84 ? smoothstep01((ux - 0.84) / 0.16) * 0.045 : 0;
+  const {
+    duvetHalfWidth,
+    duvetStartZ,
+    occupiedDuvetStartZ,
+    duvetEndZ,
+    mattressTopY,
+  } = BED_METRICS;
 
   if (!occupied) {
+    const ux = clamp01(Math.abs(x) / duvetHalfWidth);
+    const length = duvetEndZ - duvetStartZ;
+    const vz = clamp01((z - duvetStartZ) / length);
+
+    const neckDip = Math.exp(-(((x + 0.04) / 0.24) ** 2)) * 0.03;
+    const effectiveVz = clamp01((z - (duvetStartZ + neckDip)) / Math.max(0.2, length - neckDip));
+
+    const sideEnvelope = Math.pow(Math.max(0, 1 - Math.pow(ux, 2.8)), 0.56);
+    const headRoll = smoothstep01(effectiveVz / 0.065);
+    const footRoll = smoothstep01((1 - vz) / 0.1);
+
+    // Subtle overhanging side drop onto mattress flanks (stays cleanly above bed frame y=0.46)
+    const overhangDrop = ux > 0.84 ? smoothstep01((ux - 0.84) / 0.16) * 0.045 : 0;
+
     const baseLoft = 0.095 * sideEnvelope * (0.28 + 0.72 * headRoll) * footRoll;
     const ripple =
       (Math.sin(x * 7.2 + z * 2.4) * 0.006 + Math.cos(z * 5.2) * 0.005) *
@@ -122,25 +220,31 @@ export function evaluateDuvetTopY(x: number, z: number, occupied = true): number
     return mattressTopY - overhangDrop + Math.max(0.012, baseLoft + ripple);
   }
 
-  // Occupied body dome: spans collar/ribs (-0.34) -> hip/bent knees (0.30) -> ankles/shoe toes (+0.84)
-  const chestLoft =
-    Math.exp(-(((x - 0.0) / 0.45) ** 2) - (((z + 0.14) / 0.38) ** 2)) * 0.41;
-  const hipKneeLoft =
-    Math.exp(-(((x - 0.1) / 0.45) ** 2) - (((z - 0.32) / 0.46) ** 2)) * 0.42;
-  const shinFootLoft =
-    Math.exp(-(((x - 0.05) / 0.42) ** 2) - (((z - 0.66) / 0.36) ** 2)) * 0.38;
+  const ux = clamp01(Math.abs(x) / duvetHalfWidth);
+  const sideEnvelope = Math.pow(Math.max(0, 1 - Math.pow(ux, 2.8)), 0.56);
+  const overhangDrop = ux > 0.84 ? smoothstep01((ux - 0.84) / 0.16) * 0.045 : 0;
+  const zc = Math.max(occupiedDuvetStartZ, Math.min(duvetEndZ, z));
 
-  const bodyRise = Math.max(chestLoft, hipKneeLoft, shinFootLoft);
-  const quiltThickness = 0.095 * sideEnvelope * (0.32 + 0.68 * headRoll) * footRoll;
+  // Unoccupied-style flat base with long, soft head/foot rolls.
+  const headRoll = smoothstep01((zc - occupiedDuvetStartZ) / 0.16);
+  const footRoll = smoothstep01((duvetEndZ - zc) / 0.18);
+  const baseLoft = 0.095 * sideEnvelope * (0.35 + 0.65 * headRoll) * footRoll;
+
+  // Localized asymmetric body mound following the sleeper under the duvet.
+  const cx = OCCUPIED_MOUND_CENTER_X(zc);
+  const dx = x - cx;
+  const moundWidth =
+    dx < 0 ? OCCUPIED_MOUND_LEFT_WIDTH(zc) : OCCUPIED_MOUND_RIGHT_WIDTH(zc);
+  const mound = OCCUPIED_MOUND_AMPLITUDE(zc) *
+    Math.exp(-Math.pow(Math.abs(dx) / moundWidth, OCCUPIED_MOUND_SHAPE));
+
   const fabricFolds =
-    (Math.sin(x * 6.8 + z * 3.1) * 0.009 + Math.cos(z * 5.4 - x * 2.2) * 0.007) *
+    (Math.sin(x * 7.2 + z * 2.4) * 0.006 + Math.cos(z * 5.2) * 0.005) *
     sideEnvelope *
     headRoll *
-    footRoll;
-
-  const occupiedRise =
-    (quiltThickness + bodyRise * (0.45 + 0.55 * headRoll) * footRoll + fabricFolds) * sideEnvelope;
-  return mattressTopY - overhangDrop + Math.max(0.014, occupiedRise);
+    footRoll *
+    0.6;
+  return mattressTopY - overhangDrop + Math.max(0.014, baseLoft + mound + fabricFolds);
 }
 
 function buildClosedSurfaceGrid(
@@ -286,24 +390,29 @@ export function getThrowCushionGeometry(): THREE.BufferGeometry {
 export function getDuvetGeometry(occupied: boolean): THREE.BufferGeometry {
   const existing = cachedDuvetGeos.get(occupied);
   if (existing) return existing;
-  const { duvetHalfWidth, duvetStartZ, duvetEndZ, mattressTopY } = BED_METRICS;
-  const nx = 22;
-  const nz = 20;
+  const { duvetHalfWidth, duvetStartZ, occupiedDuvetStartZ, duvetEndZ, mattressTopY } =
+    BED_METRICS;
+  const startZ = occupied ? occupiedDuvetStartZ : duvetStartZ;
+  const nx = occupied ? 40 : 22;
+  const nz = occupied ? 40 : 20;
   const geo = buildClosedSurfaceGrid(
     nx,
     nz,
     (ix) => -duvetHalfWidth + (ix / nx) * (duvetHalfWidth * 2),
     (ix, iz) => {
+      if (occupied) {
+        return startZ + (iz / nz) * (duvetEndZ - startZ);
+      }
       const x = -duvetHalfWidth + (ix / nx) * (duvetHalfWidth * 2);
       const neckCurve = Math.exp(-(((x + 0.04) / 0.24) ** 2)) * 0.03;
-      const startZ = duvetStartZ + neckCurve * (1 - iz / nz);
-      return startZ + (iz / nz) * (duvetEndZ - startZ);
+      const rowStartZ = duvetStartZ + neckCurve * (1 - iz / nz);
+      return rowStartZ + (iz / nz) * (duvetEndZ - rowStartZ);
     },
     (x, z) => evaluateDuvetTopY(x, z, occupied) - mattressTopY,
     (x, z) => {
       const ux = clamp01(Math.abs(x) / duvetHalfWidth);
       const overhang = ux > 0.85 ? smoothstep01((ux - 0.85) / 0.15) * 0.07 : 0;
-      const vz = clamp01((z - duvetStartZ) / (duvetEndZ - duvetStartZ));
+      const vz = clamp01((z - startZ) / (duvetEndZ - startZ));
       const headCurve = 1 - smoothstep01(vz / 0.12);
       return -overhang - headCurve * 0.004;
     }
@@ -320,14 +429,19 @@ export function getDuvetCuffGeometry(occupied: boolean): THREE.BufferGeometry {
   if (existing) return existing;
   const cuffHalfW = BED_METRICS.duvetHalfWidth - 0.015;
   const cuffDepth = 0.2;
-  const { duvetStartZ, mattressTopY } = BED_METRICS;
-  const nx = 22;
-  const nz = 8;
+  const { duvetStartZ, occupiedDuvetStartZ, mattressTopY } = BED_METRICS;
+  const startZ = occupied ? occupiedDuvetStartZ : duvetStartZ;
+  const nx = occupied ? 40 : 22;
+  const nz = occupied ? 12 : 8;
   const geo = buildClosedSurfaceGrid(
     nx,
     nz,
     (ix) => -cuffHalfW + (ix / nx) * (cuffHalfW * 2),
     (ix, iz) => {
+      if (occupied) {
+        const z0 = startZ - 0.005;
+        return z0 + (iz / nz) * cuffDepth;
+      }
       const x = -cuffHalfW + (ix / nx) * (cuffHalfW * 2);
       const neckCurve = Math.exp(-(((x + 0.04) / 0.24) ** 2)) * 0.03;
       const z0 = duvetStartZ + neckCurve - 0.01;
@@ -335,12 +449,19 @@ export function getDuvetCuffGeometry(occupied: boolean): THREE.BufferGeometry {
     },
     (x, z) => {
       const ux = clamp01(Math.abs(x) / cuffHalfW);
+      if (occupied) {
+        const vz = clamp01((z - (startZ - 0.005)) / cuffDepth);
+        const roll = Math.sin(vz * Math.PI) * 0.018 * Math.pow(Math.max(0, 1 - ux * ux), 0.55);
+        return (
+          evaluateDuvetTopY(x, Math.max(startZ, z), true) - mattressTopY + 0.006 + roll
+        );
+      }
       const neckCurve = Math.exp(-(((x + 0.04) / 0.24) ** 2)) * 0.03;
       const vz = clamp01((z - (duvetStartZ + neckCurve - 0.01)) / cuffDepth);
       const roll = Math.sin(vz * Math.PI) * 0.022 * Math.pow(Math.max(0, 1 - ux * ux), 0.35);
-      return evaluateDuvetTopY(x, Math.max(duvetStartZ, z), occupied) - mattressTopY + 0.008 + roll;
+      return evaluateDuvetTopY(x, Math.max(duvetStartZ, z), false) - mattressTopY + 0.008 + roll;
     },
-    (x, z) => evaluateDuvetTopY(x, Math.max(duvetStartZ, z), occupied) - mattressTopY - 0.025
+    (x, z) => evaluateDuvetTopY(x, Math.max(startZ, z), occupied) - mattressTopY - 0.025
   );
   cachedCuffGeos.set(occupied, geo);
   return geo;
@@ -356,8 +477,8 @@ export function getDuvetThrowGeometry(occupied: boolean): THREE.BufferGeometry {
   const z0 = 0.56;
   const z1 = 0.92;
   const { mattressTopY } = BED_METRICS;
-  const nx = 18;
-  const nz = 8;
+  const nx = 32;
+  const nz = 12;
   const geo = buildClosedSurfaceGrid(
     nx,
     nz,
