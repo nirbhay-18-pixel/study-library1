@@ -24,6 +24,15 @@ import {
   getPlushPillowGeometry,
   stepSleepTransition,
 } from '../campus/sleepPose';
+import {
+  RELAX_TRANSITION_DURATION_SECONDS,
+  SEATED_RELAX_POSE,
+  blendRelaxEuler,
+  easeRelaxTransition,
+  shouldBlendRelaxTransition,
+  shortestAngleDelta,
+  stepRelaxTransition,
+} from '../campus/relaxPose';
 
 it('anchors activity to the nearby bed while keeping a standing position', () => {
   const room = initialLayout();
@@ -269,7 +278,7 @@ it('drains only liquid while keeping glass full-size and tilting rim naturally t
   expect(sip.mouthWorld.distanceTo(sip.rimWorld)).toBeLessThan(0.14);
 });
 
-it('rests dining-table hands on tabletop height and bench resting hands onto bench cushion beside hips', () => {
+it('rests dining-table hands on tabletop and Relax palms flat on their matching thighs', () => {
   const measureSeatedHands = (
     leanX: number,
     armRot: [number, number, number],
@@ -318,21 +327,405 @@ it('rests dining-table hands on tabletop height and bench resting hands onto ben
   expect(tablePalm.y).toBeGreaterThanOrEqual(0.9);
   expect(tablePalm.y).toBeLessThanOrEqual(0.95);
 
-  // Relaxed bench resting pose lowers shoulders & rests palms/fingers cleanly onto 0.50m cushion beside thighs
-  const { palm: restPalm, finger: restFinger } = measureSeatedHands(
-    -0.04,
-    [0.06, 0, 0.25],
-    [-0.16, 0, -0.21],
-    [0.36, 0, 0],
-    0.99,
+  const RELAX_SHOULDER_Y = 1.06;
+  const TORSO_RADIUS = 0.175;
+  const TORSO_AXIS_MIN_Y = 0.16;
+  const TORSO_AXIS_MAX_Y = 0.56;
+  const THIGH_RADIUS = 0.066;
+  const THIGH_AXIS_Y = 0.56;
+  const THIGH_AXIS_Z_MIN = 0.13;
+  const THIGH_AXIS_Z_MAX = 0.37;
+  const THIGH_AXIS_X = 0.105;
+  const UPPER_ARM_RADIUS = 0.056;
+  const FOREARM_RADIUS = 0.046;
+  const FINGER_RADIUS = 0.0075;
+  const THUMB_RADIUS = 0.009;
+  const UPPER_ARM_LENGTH = 0.24;
+  const HAND_OFFSET = new THREE.Vector3(0, -0.23, 0.01);
+  const MAX_ARM_REACH = UPPER_ARM_LENGTH + HAND_OFFSET.length();
+
+  const measureTorsoGap = (torso: THREE.Group, worldPoint: THREE.Vector3) => {
+    const local = torso.worldToLocal(worldPoint.clone());
+    const axisY = THREE.MathUtils.clamp(local.y, TORSO_AXIS_MIN_Y, TORSO_AXIS_MAX_Y);
+    const offset = local.sub(new THREE.Vector3(0, axisY, 0));
+    return offset.length() - TORSO_RADIUS;
+  };
+
+  const measureThighSurfaceY = (x: number, z: number, axisX: number) => {
+    const dx = x - axisX;
+    const dz =
+      z < THIGH_AXIS_Z_MIN
+        ? z - THIGH_AXIS_Z_MIN
+        : z > THIGH_AXIS_Z_MAX
+        ? z - THIGH_AXIS_Z_MAX
+        : 0;
+    const radialSquared = dx * dx + dz * dz;
+    if (radialSquared > THIGH_RADIUS * THIGH_RADIUS) return null;
+    return THIGH_AXIS_Y + Math.sqrt(THIGH_RADIUS * THIGH_RADIUS - radialSquared);
+  };
+
+  const measureSegmentDistance = (
+    startA: THREE.Vector3,
+    endA: THREE.Vector3,
+    startB: THREE.Vector3,
+    endB: THREE.Vector3,
+  ) => {
+    const deltaA = endA.clone().sub(startA);
+    const deltaB = endB.clone().sub(startB);
+    const relative = startA.clone().sub(startB);
+    const a = deltaA.dot(deltaA);
+    const e = deltaB.dot(deltaB);
+    const f = deltaB.dot(relative);
+    const c = deltaA.dot(relative);
+    const b = deltaA.dot(deltaB);
+    const denominator = a * e - b * b;
+    let s =
+      denominator > 1e-12
+        ? THREE.MathUtils.clamp((b * f - c * e) / denominator, 0, 1)
+        : 0;
+    let t = (b * s + f) / e;
+    if (t < 0) {
+      t = 0;
+      s = THREE.MathUtils.clamp(-c / a, 0, 1);
+    } else if (t > 1) {
+      t = 1;
+      s = THREE.MathUtils.clamp((b - c) / a, 0, 1);
+    }
+    const closestA = startA.clone().addScaledVector(deltaA, s);
+    const closestB = startB.clone().addScaledVector(deltaB, t);
+    return closestA.distanceTo(closestB);
+  };
+
+  const measureRelaxArm = (
+    side: 'left' | 'right',
+    armRot: readonly [number, number, number],
+    forearmRot: readonly [number, number, number],
+    handRot: readonly [number, number, number],
+  ) => {
+    const root = new THREE.Group();
+    const torso = new THREE.Group();
+    torso.position.set(0, 0.56, 0.08);
+    torso.rotation.x = -0.04;
+    const arm = new THREE.Group();
+    arm.position.set(side === 'left' ? -0.205 : 0.205, RELAX_SHOULDER_Y - 0.56, 0.02);
+    arm.rotation.set(...armRot);
+    const forearm = new THREE.Group();
+    forearm.position.set(0, -UPPER_ARM_LENGTH, 0);
+    forearm.rotation.set(...forearmRot);
+    const hand = new THREE.Group();
+    hand.position.copy(HAND_OFFSET);
+    hand.rotation.set(...handRot);
+    forearm.add(hand);
+    arm.add(forearm);
+    torso.add(arm);
+    root.add(torso);
+    root.updateMatrixWorld(true);
+
+    const world = (object: THREE.Object3D, x: number, y: number, z: number) =>
+      object.localToWorld(new THREE.Vector3(x, y, z));
+    const shoulder = world(arm, 0, 0, 0);
+    const elbow = world(forearm, 0, 0, 0);
+    const wrist = world(hand, 0, 0, 0);
+    const palm = world(hand, 0, 0, 0.03);
+    const palmBottomCenter = world(hand, 0, -0.012, 0.03);
+    const handQuaternion = hand.getWorldQuaternion(new THREE.Quaternion());
+    const forearmQuaternion = forearm.getWorldQuaternion(new THREE.Quaternion());
+    const handY = new THREE.Vector3(0, 1, 0).applyQuaternion(handQuaternion);
+    const handZ = new THREE.Vector3(0, 0, 1).applyQuaternion(handQuaternion);
+
+    const thighAxisX = side === 'left' ? -THIGH_AXIS_X : THIGH_AXIS_X;
+    const thighStart = new THREE.Vector3(thighAxisX, THIGH_AXIS_Y, THIGH_AXIS_Z_MIN);
+    const thighEnd = new THREE.Vector3(thighAxisX, THIGH_AXIS_Y, THIGH_AXIS_Z_MAX);
+
+    let palmFaceMinGap = Number.POSITIVE_INFINITY;
+    let palmFaceMaxGap = Number.NEGATIVE_INFINITY;
+    let palmOffThigh = 0;
+    let palmTorsoGap = Number.POSITIVE_INFINITY;
+    const samples = 40;
+    for (let ix = 0; ix <= samples; ix++) {
+      for (let iz = 0; iz <= samples; iz++) {
+        const point = world(
+          hand,
+          -0.041 + (0.082 * ix) / samples,
+          -0.012,
+          -0.007 + (0.074 * iz) / samples,
+        );
+        palmTorsoGap = Math.min(palmTorsoGap, measureTorsoGap(torso, point));
+        const thighSurfaceY = measureThighSurfaceY(point.x, point.z, thighAxisX);
+        if (thighSurfaceY === null) {
+          palmOffThigh += 1;
+          continue;
+        }
+        const gap = point.y - thighSurfaceY;
+        palmFaceMinGap = Math.min(palmFaceMinGap, gap);
+        palmFaceMaxGap = Math.max(palmFaceMaxGap, gap);
+      }
+    }
+    const centerSurfaceY = measureThighSurfaceY(
+      palmBottomCenter.x,
+      palmBottomCenter.z,
+      thighAxisX,
+    );
+    const palmCenterGap =
+      centerSurfaceY === null ? Number.POSITIVE_INFINITY : palmBottomCenter.y - centerSurfaceY;
+    const palmTilt = Math.acos(THREE.MathUtils.clamp(handY.y, -1, 1));
+
+    let fingerMinGap = Number.POSITIVE_INFINITY;
+    let fingerMaxGap = Number.NEGATIVE_INFINITY;
+    const fingerXs = [-0.027, -0.009, 0.009, 0.027];
+    for (let index = 0; index < fingerXs.length; index++) {
+      const fingerZ = (index - 1.5) * 0.03;
+      const fingerDirection = new THREE.Vector3(-Math.sin(fingerZ), 0, Math.cos(fingerZ));
+      const fingerCenter = new THREE.Vector3(fingerXs[index], -0.002, 0.072);
+      const fingerLocalStart = fingerCenter.clone().addScaledVector(fingerDirection, -0.012);
+      const fingerLocalEnd = fingerCenter.clone().addScaledVector(fingerDirection, 0.012);
+      const fingerStart = world(hand, fingerLocalStart.x, fingerLocalStart.y, fingerLocalStart.z);
+      const fingerEnd = world(hand, fingerLocalEnd.x, fingerLocalEnd.y, fingerLocalEnd.z);
+      const gap =
+        measureSegmentDistance(fingerStart, fingerEnd, thighStart, thighEnd) -
+        FINGER_RADIUS -
+        THIGH_RADIUS;
+      fingerMinGap = Math.min(fingerMinGap, gap);
+      fingerMaxGap = Math.max(fingerMaxGap, gap);
+    }
+
+    const thumbRotationZ = (side === 'left' ? 1 : -1) * 1.15;
+    const thumbDirection = new THREE.Vector3(
+      -Math.sin(thumbRotationZ),
+      Math.cos(thumbRotationZ),
+      0,
+    );
+    const thumbCenter = new THREE.Vector3(side === 'left' ? 0.048 : -0.048, 0, 0.025);
+    const thumbLocalStart = thumbCenter.clone().addScaledVector(thumbDirection, -0.012);
+    const thumbLocalEnd = thumbCenter.clone().addScaledVector(thumbDirection, 0.012);
+    const thumbStart = world(hand, thumbLocalStart.x, thumbLocalStart.y, thumbLocalStart.z);
+    const thumbEnd = world(hand, thumbLocalEnd.x, thumbLocalEnd.y, thumbLocalEnd.z);
+    const thumbGap =
+      measureSegmentDistance(thumbStart, thumbEnd, thighStart, thighEnd) -
+      THUMB_RADIUS -
+      THIGH_RADIUS;
+
+    const sleeveStart = world(forearm, 0, -0.21, 0);
+    const sleeveEnd = world(forearm, 0, -0.02, 0);
+    const sleeveGap =
+      measureSegmentDistance(sleeveStart, sleeveEnd, thighStart, thighEnd) -
+      FOREARM_RADIUS -
+      THIGH_RADIUS;
+
+    let upperArmClearance = Number.POSITIVE_INFINITY;
+    let forearmClearance = Number.POSITIVE_INFINITY;
+    let forearmElbowSideClearance = Number.POSITIVE_INFINITY;
+    for (let i = 1; i <= 20; i++) {
+      const t = i / 20;
+      if (t >= 0.25) {
+        const upperPoint = shoulder.clone().lerp(elbow, t);
+        upperArmClearance = Math.min(
+          upperArmClearance,
+          measureTorsoGap(torso, upperPoint) - UPPER_ARM_RADIUS,
+        );
+      }
+      const forearmPoint = elbow.clone().lerp(wrist, t);
+      const forearmGap = measureTorsoGap(torso, forearmPoint) - FOREARM_RADIUS;
+      forearmClearance = Math.min(forearmClearance, forearmGap);
+      if (t <= 0.65) {
+        forearmElbowSideClearance = Math.min(forearmElbowSideClearance, forearmGap);
+      }
+    }
+    const elbowTorsoGap = measureTorsoGap(torso, elbow);
+
+    const upperDirection = elbow.clone().sub(shoulder).normalize();
+    const forearmDirection = wrist.clone().sub(elbow).normalize();
+    const elbowInterior =
+      Math.PI - Math.acos(THREE.MathUtils.clamp(upperDirection.dot(forearmDirection), -1, 1));
+    const wristBend = Math.acos(
+      THREE.MathUtils.clamp(forearmDirection.dot(handZ), -1, 1),
+    );
+    const handLocalToForearm = forearmQuaternion.clone().invert().multiply(handQuaternion);
+    const forearmTwistAxis = new THREE.Vector3(1, 0, 0).applyQuaternion(handLocalToForearm);
+    const forearmTwist = Math.acos(THREE.MathUtils.clamp(forearmTwistAxis.x, -1, 1));
+    const reachRatio = shoulder.distanceTo(wrist) / MAX_ARM_REACH;
+
+    return {
+      side,
+      shoulder,
+      palm,
+      palmBottomCenter,
+      handY,
+      handZ,
+      thighAxisX,
+      palmFaceMinGap,
+      palmFaceMaxGap,
+      palmOffThigh,
+      palmCenterGap,
+      palmTilt,
+      palmTorsoGap,
+      fingerMinGap,
+      fingerMaxGap,
+      thumbGap,
+      sleeveGap,
+      upperArmClearance,
+      forearmClearance,
+      forearmElbowSideClearance,
+      elbowTorsoGap,
+      elbowInterior,
+      wristBend,
+      forearmTwist,
+      reachRatio,
+    };
+  };
+
+  const left = measureRelaxArm(
+    'left',
+    SEATED_RELAX_POSE.leftArmRot,
+    SEATED_RELAX_POSE.leftForearmRot,
+    SEATED_RELAX_POSE.leftHandRot,
   );
-  const palmBottomY = restPalm.y - 0.012;
-  const fingerBottomY = restFinger.y - 0.0075;
-  expect(restPalm.x).toBeGreaterThan(0.22); // outside thighs on cushion
-  expect(palmBottomY).toBeGreaterThanOrEqual(0.495);
-  expect(palmBottomY).toBeLessThanOrEqual(0.54);
-  expect(fingerBottomY).toBeGreaterThanOrEqual(0.495);
-  expect(fingerBottomY).toBeLessThanOrEqual(0.525);
+  const right = measureRelaxArm(
+    'right',
+    SEATED_RELAX_POSE.rightArmRot,
+    SEATED_RELAX_POSE.rightForearmRot,
+    SEATED_RELAX_POSE.rightHandRot,
+  );
+
+  expect(SEATED_RELAX_POSE.leftArmRot).toEqual([-0.192, 0.717, 0.062]);
+  expect(SEATED_RELAX_POSE.leftForearmRot).toEqual([-0.403, 0, 0]);
+  expect(SEATED_RELAX_POSE.leftHandRot).toEqual([0.604, -0.277, 0.094]);
+  expect(SEATED_RELAX_POSE.rightArmRot).toEqual([-0.192, -0.717, -0.062]);
+  expect(SEATED_RELAX_POSE.rightForearmRot).toEqual([-0.403, 0, 0]);
+  expect(SEATED_RELAX_POSE.rightHandRot).toEqual([0.604, 0.277, -0.094]);
+
+  for (const arm of [left, right]) {
+    const inwardSign = arm.side === 'left' ? 1 : -1;
+
+    // Shoulders stay at the natural upright seated height (~1.0604m), not lowered to the old 0.99m watch height.
+    expect(arm.shoulder.y).toBeGreaterThan(1.05);
+    expect(arm.shoulder.y).toBeLessThan(1.07);
+
+    // Palms rest face-down with fingers pointing forward and angled inward along the thighs.
+    expect(arm.handY.y).toBeGreaterThan(0.999);
+    expect(arm.palmTilt).toBeLessThan((0.5 * Math.PI) / 180);
+    expect(arm.handZ.z).toBeGreaterThan(0.85);
+    expect(Math.abs(arm.handZ.y)).toBeLessThan(0.01);
+    expect(arm.handZ.x * inwardSign).toBeGreaterThan(0.35);
+
+    // Full palm face stays on the matching thigh with centre contact and no penetration.
+    expect(arm.palmOffThigh).toBe(0);
+    expect(arm.palmFaceMinGap).toBeGreaterThanOrEqual(0);
+    expect(arm.palmFaceMinGap).toBeLessThan(0.002);
+    expect(arm.palmCenterGap).toBeGreaterThan(0);
+    expect(arm.palmCenterGap).toBeLessThanOrEqual(0.002);
+    expect(arm.palmFaceMaxGap).toBeLessThan(0.03); // rigid flat palm corners hover ~28.5mm over curved thigh
+    expect(Math.abs(arm.palmBottomCenter.x - arm.thighAxisX)).toBeLessThan(0.01); // centred over matching thigh axis (~1.1mm)
+    expect(arm.palmBottomCenter.z).toBeGreaterThan(THIGH_AXIS_Z_MIN);
+    expect(arm.palmBottomCenter.z).toBeLessThan(THIGH_AXIS_Z_MAX);
+    expect(arm.palmTorsoGap).toBeGreaterThan(0.01); // clear of torso (~13.8mm)
+
+    // Fingers and thumb relax close to the thigh without clipping.
+    expect(arm.fingerMinGap).toBeGreaterThan(0.001); // ~3.1mm measured
+    expect(arm.fingerMaxGap).toBeLessThan(0.02); // ~11.4mm measured
+    expect(arm.thumbGap).toBeGreaterThan(0.005); // ~13.3mm measured
+    expect(arm.thumbGap).toBeLessThan(0.025);
+
+    // Natural reach and joint limits without stretching or wrist twisting.
+    expect(arm.elbowInterior).toBeGreaterThan((150 * Math.PI) / 180);
+    expect(arm.elbowInterior).toBeLessThan((160 * Math.PI) / 180);
+    expect(arm.reachRatio).toBeLessThan(0.98);
+    expect(arm.wristBend).toBeLessThan((56 * Math.PI) / 180);
+    expect(arm.forearmTwist).toBeLessThan((30 * Math.PI) / 180);
+
+    // The 46mm-radius forearm sleeve capsule overhangs the wrist pivot by 20mm and
+    // inherently intersects the 66mm-radius thigh capsule for a flat centre-contacting
+    // palm. Document and bound the ~-18.6mm overlap instead of distorting proportions.
+    expect(arm.sleeveGap).toBeGreaterThan(-0.022);
+    expect(arm.sleeveGap).toBeLessThan(0);
+
+    // Inherent arm/torso capsule baselines stay bounded; the elbow itself clears the torso.
+    expect(arm.upperArmClearance).toBeGreaterThan(-0.035);
+    expect(arm.forearmClearance).toBeGreaterThan(-0.035);
+    expect(arm.forearmElbowSideClearance).toBeGreaterThan(-0.035);
+    expect(arm.elbowTorsoGap).toBeGreaterThan(0.02);
+  }
+
+  // Independent side checks verify the left and right arms rest on their matching thighs.
+  expect(left.palmBottomCenter.x).toBeLessThan(left.thighAxisX);
+  expect(right.palmBottomCenter.x).toBeGreaterThan(right.thighAxisX);
+  expect(left.handZ.x).toBeGreaterThan(0);
+  expect(right.handZ.x).toBeLessThan(0);
+});
+
+it('eases Relax arm transitions with shortest Euler angles only for read, rest and standing', () => {
+  expect(shortestAngleDelta(3, -3)).toBeCloseTo(2 * Math.PI - 6, 6);
+  expect(shortestAngleDelta(-3, 3)).toBeCloseTo(6 - 2 * Math.PI, 6);
+  expect(shortestAngleDelta(0.2, -0.1)).toBeCloseTo(-0.3, 6);
+
+  expect(easeRelaxTransition(-1)).toBe(0);
+  expect(easeRelaxTransition(0)).toBe(0);
+  expect(easeRelaxTransition(0.5)).toBeCloseTo(0.5, 6);
+  expect(easeRelaxTransition(1)).toBe(1);
+  expect(easeRelaxTransition(2)).toBe(1);
+
+  expect(stepRelaxTransition(0, -0.016)).toBe(0);
+  expect(stepRelaxTransition(0, 0)).toBe(0);
+  expect(stepRelaxTransition(0, Number.NaN)).toBe(0);
+  expect(stepRelaxTransition(0, Number.POSITIVE_INFINITY)).toBe(0);
+  expect(stepRelaxTransition(0, 0.016)).toBeCloseTo(
+    0.016 / RELAX_TRANSITION_DURATION_SECONDS,
+    6,
+  );
+  expect(stepRelaxTransition(1, 0.016)).toBe(1);
+  expect(stepRelaxTransition(0, 5)).toBe(1);
+
+  let progress = 0;
+  for (let i = 0; i < 40; i++) {
+    const next = stepRelaxTransition(progress, 0.016);
+    expect(next).toBeGreaterThanOrEqual(progress);
+    progress = next;
+  }
+  expect(progress).toBe(1);
+
+  // Reading -> Relax blends from the existing book-holding arm angles toward the thigh-rest pose.
+  const readRightArm = [-0.46, -0.16, -0.14] as const;
+  const start = blendRelaxEuler(readRightArm, SEATED_RELAX_POSE.rightArmRot, 0);
+  expect(start[0]).toBeCloseTo(readRightArm[0], 6);
+  expect(start[1]).toBeCloseTo(readRightArm[1], 6);
+  expect(start[2]).toBeCloseTo(readRightArm[2], 6);
+  const midpoint = blendRelaxEuler(readRightArm, SEATED_RELAX_POSE.rightArmRot, 0.5);
+  expect(midpoint[0]).toBeCloseTo((readRightArm[0] + SEATED_RELAX_POSE.rightArmRot[0]) / 2, 6);
+  expect(midpoint[1]).toBeCloseTo((readRightArm[1] + SEATED_RELAX_POSE.rightArmRot[1]) / 2, 6);
+  expect(midpoint[2]).toBeCloseTo((readRightArm[2] + SEATED_RELAX_POSE.rightArmRot[2]) / 2, 6);
+  const end = blendRelaxEuler(readRightArm, SEATED_RELAX_POSE.rightArmRot, 1);
+  expect(end[0]).toBeCloseTo(SEATED_RELAX_POSE.rightArmRot[0], 6);
+  expect(end[1]).toBeCloseTo(SEATED_RELAX_POSE.rightArmRot[1], 6);
+  expect(end[2]).toBeCloseTo(SEATED_RELAX_POSE.rightArmRot[2], 6);
+
+  // Shortest-angle blend crosses ±PI instead of unwinding the long way around.
+  const wrappedFrom = [3, 0, 0] as const;
+  const wrappedTo = [-3, 0.4, 0] as const;
+  const wrappedMid = blendRelaxEuler(wrappedFrom, wrappedTo, 0.5);
+  expect(wrappedMid[0]).toBeGreaterThan(3);
+  expect(Math.abs(shortestAngleDelta(wrappedMid[0], wrappedTo[0]))).toBeLessThan(Math.PI);
+  const wrappedEnd = blendRelaxEuler(wrappedFrom, wrappedTo, 1);
+  expect(Math.abs(shortestAngleDelta(wrappedEnd[0], wrappedTo[0]))).toBeLessThan(1e-9);
+  expect(wrappedEnd[1]).toBeCloseTo(wrappedTo[1], 6);
+
+  const context = (activity: string | undefined, seated: boolean) => ({ activity, seated });
+  expect(shouldBlendRelaxTransition(context('read', true), context('rest', true))).toBe(true);
+  expect(shouldBlendRelaxTransition(context('rest', true), context('read', true))).toBe(true);
+  expect(shouldBlendRelaxTransition(context('read', true), context(undefined, false))).toBe(true);
+  expect(shouldBlendRelaxTransition(context('rest', true), context(undefined, false))).toBe(true);
+  expect(shouldBlendRelaxTransition(context(undefined, false), context('read', true))).toBe(true);
+  expect(shouldBlendRelaxTransition(context(undefined, false), context('rest', true))).toBe(true);
+  expect(shouldBlendRelaxTransition(context('rest', true), context('rest', true))).toBe(false);
+  expect(shouldBlendRelaxTransition(context('read', true), context('read', true))).toBe(false);
+  expect(shouldBlendRelaxTransition(context(undefined, false), context(undefined, false))).toBe(false);
+
+  for (const activity of ['sleep', 'eat', 'sit', 'study', 'watch', 'phone', 'play'] as const) {
+    expect(shouldBlendRelaxTransition(context('read', true), context(activity, true))).toBe(false);
+    expect(shouldBlendRelaxTransition(context('rest', true), context(activity, true))).toBe(false);
+    expect(shouldBlendRelaxTransition(context(activity, true), context('read', true))).toBe(false);
+    expect(shouldBlendRelaxTransition(context(activity, true), context('rest', true))).toBe(false);
+    expect(shouldBlendRelaxTransition(context(activity, false), context(undefined, false))).toBe(false);
+  }
 });
 
 it('aligns a relaxed side-sleeping character under a smooth, fully covering duvet', () => {
