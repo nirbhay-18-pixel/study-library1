@@ -99,6 +99,14 @@ import {
   resolveFoodConfig,
 } from '../campus/foods';
 import { SLEEP_JOINT_ANGLES } from '../campus/sleepPose';
+import {
+  SEATED_RELAX_POSE,
+  blendRelaxEuler,
+  shouldBlendRelaxTransition,
+  stepRelaxTransition,
+  type EulerTriple,
+  type RelaxTransitionContext,
+} from '../campus/relaxPose';
 import VirtualJoystick, { type JoystickState } from './VirtualJoystick';
 import CharacterCustomizer from './CharacterCustomizer';
 import {
@@ -946,6 +954,14 @@ export function StudentCharacter({
   const mouthMeshRef = useRef<THREE.Mesh>(null);
   const heldFoodRef = useRef<THREE.Group>(null);
   const heldUtensilRef = useRef<THREE.Group>(null);
+  const relaxTransitionRef = useRef<{
+    progress: number;
+    from: Record<
+      'leftArm' | 'leftForearm' | 'leftHand' | 'rightArm' | 'rightForearm' | 'rightHand',
+      EulerTriple
+    > | null;
+  }>({ progress: 1, from: null });
+  const relaxContextRef = useRef<RelaxTransitionContext | null>(null);
 
   const shirtMaterial = useMemo(
     () => new THREE.MeshStandardMaterial({ color, roughness: 0.76 }),
@@ -1001,12 +1017,14 @@ export function StudentCharacter({
     return undefined;
   }, [trouserMaterial, assets.trouserMat]);
 
-  const isSeatedRestPose = seated && (activity === 'rest' || activity === 'watch');
+  const isSeatedWatchPose = seated && activity === 'watch';
   const bodyY = seated ? 0.92 : 1.01;
   const neckY = seated ? 1.25 : 1.35;
   const headY = seated ? 1.44 : 1.54;
   const shoulderY = seated
-    ? isSeatedRestPose
+    ? activity === 'rest'
+      ? 1.06
+      : isSeatedWatchPose
       ? 0.99
       : SEATED_STUDY_POSE.shoulderY
     : 1.26;
@@ -1026,7 +1044,50 @@ export function StudentCharacter({
   const localHeadY = headY - seatedOffsetY;
   const localShoulderY = shoulderY - seatedOffsetY;
 
-  useFrame(({ clock }) => {
+  useFrame(({ clock }, delta) => {
+    const nextRelaxContext: RelaxTransitionContext = { activity, seated };
+    const previousRelaxContext = relaxContextRef.current;
+    const relaxTransition = relaxTransitionRef.current;
+    if (
+      !previousRelaxContext ||
+      previousRelaxContext.activity !== nextRelaxContext.activity ||
+      previousRelaxContext.seated !== nextRelaxContext.seated
+    ) {
+      if (
+        previousRelaxContext &&
+        shouldBlendRelaxTransition(previousRelaxContext, nextRelaxContext) &&
+        leftArmRef.current &&
+        leftForearmRef.current &&
+        leftHandRef.current &&
+        rightArmRef.current &&
+        rightForearmRef.current &&
+        rightHandRef.current
+      ) {
+        const capture = (group: THREE.Group): EulerTriple => [
+          group.rotation.x,
+          group.rotation.y,
+          group.rotation.z,
+        ];
+        relaxTransition.progress = 0;
+        relaxTransition.from = {
+          leftArm: capture(leftArmRef.current),
+          leftForearm: capture(leftForearmRef.current),
+          leftHand: capture(leftHandRef.current),
+          rightArm: capture(rightArmRef.current),
+          rightForearm: capture(rightForearmRef.current),
+          rightHand: capture(rightHandRef.current),
+        };
+      } else {
+        relaxTransition.progress = 1;
+        relaxTransition.from = null;
+      }
+      relaxContextRef.current = nextRelaxContext;
+    }
+    if (relaxTransition.from && relaxTransition.progress < 1) {
+      relaxTransition.progress = stepRelaxTransition(relaxTransition.progress, delta);
+      if (relaxTransition.progress >= 1) relaxTransition.from = null;
+    }
+
     const t = clock.getElapsedTime();
     const moveIntensity = walking
       ? movementRef
@@ -1121,8 +1182,18 @@ export function StudentCharacter({
         if (rightForearmRef.current) rightForearmRef.current.rotation.set(-1.16, 0.04, 0);
         if (leftHandRef.current) leftHandRef.current.rotation.set(1.62, 0, 0);
         if (rightHandRef.current) rightHandRef.current.rotation.set(1.62, 0, 0);
+      } else if (activity === 'rest') {
+        // Shared bench/sofa Relax pose: both palms rest flat on their matching thighs with shoulders kept upright.
+        if (leftArmRef.current) leftArmRef.current.rotation.set(...SEATED_RELAX_POSE.leftArmRot);
+        if (rightArmRef.current) rightArmRef.current.rotation.set(...SEATED_RELAX_POSE.rightArmRot);
+        if (leftForearmRef.current) leftForearmRef.current.rotation.set(...SEATED_RELAX_POSE.leftForearmRot);
+        if (rightForearmRef.current) {
+          rightForearmRef.current.rotation.set(...SEATED_RELAX_POSE.rightForearmRot);
+        }
+        if (leftHandRef.current) leftHandRef.current.rotation.set(...SEATED_RELAX_POSE.leftHandRot);
+        if (rightHandRef.current) rightHandRef.current.rotation.set(...SEATED_RELAX_POSE.rightHandRot);
       } else {
-        // Relaxed bench/sofa seated posture: drop shoulders & rest palms cleanly on the bench/cushion beside hips (~0.50-0.52m)
+        // Existing generic seated fallback (watch / non-active arm of phone/play) preserved unchanged.
         if (leftArmRef.current) leftArmRef.current.rotation.set(0.06, 0, -0.25);
         if (rightArmRef.current) rightArmRef.current.rotation.set(0.06, 0, 0.25);
         if (leftForearmRef.current) leftForearmRef.current.rotation.set(-0.16, 0, 0.21);
@@ -1400,6 +1471,22 @@ export function StudentCharacter({
       if (headRef.current) headRef.current.rotation.x = 0.2 + Math.sin(t * 0.7) * 0.025;
     }
     if (activity === 'rest' && headRef.current) headRef.current.rotation.x = -0.08 + 0.03 * Math.sin(t);
+
+    if (relaxTransition.from && relaxTransition.progress < 1) {
+      const blendGroup = (group: THREE.Group | null, start: EulerTriple) => {
+        if (!group) return;
+        const target: EulerTriple = [group.rotation.x, group.rotation.y, group.rotation.z];
+        const [x, y, z] = blendRelaxEuler(start, target, relaxTransition.progress);
+        group.rotation.set(x, y, z);
+      };
+      blendGroup(leftArmRef.current, relaxTransition.from.leftArm);
+      blendGroup(leftForearmRef.current, relaxTransition.from.leftForearm);
+      blendGroup(leftHandRef.current, relaxTransition.from.leftHand);
+      blendGroup(rightArmRef.current, relaxTransition.from.rightArm);
+      blendGroup(rightForearmRef.current, relaxTransition.from.rightForearm);
+      blendGroup(rightHandRef.current, relaxTransition.from.rightHand);
+    }
+
     if (activity === 'sleep') {
       if (leftLegRef.current) leftLegRef.current.rotation.set(...SLEEP_JOINT_ANGLES.leftLegRot);
       if (rightLegRef.current) rightLegRef.current.rotation.set(...SLEEP_JOINT_ANGLES.rightLegRot);
