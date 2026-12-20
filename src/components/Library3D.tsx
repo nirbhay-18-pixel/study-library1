@@ -100,8 +100,13 @@ import {
 } from '../campus/foods';
 import { SLEEP_JOINT_ANGLES } from '../campus/sleepPose';
 import {
+  RELAX_TRANSITION_DURATION_SECONDS,
   SEATED_RELAX_POSE,
+  easeRelaxTransition,
   blendRelaxEuler,
+  blendRelaxScalar,
+  shoulderHeight,
+  shoulderLocalY,
   shouldBlendRelaxTransition,
   stepRelaxTransition,
   type EulerTriple,
@@ -954,13 +959,23 @@ export function StudentCharacter({
   const mouthMeshRef = useRef<THREE.Mesh>(null);
   const heldFoodRef = useRef<THREE.Group>(null);
   const heldUtensilRef = useRef<THREE.Group>(null);
+  const lastRelaxPoseRef = useRef<{
+    torso: EulerTriple;
+    head: EulerTriple;
+    leftShoulderWorldY: number;
+    rightShoulderWorldY: number;
+    leftArm: EulerTriple;
+    leftForearm: EulerTriple;
+    leftHand: EulerTriple;
+    rightArm: EulerTriple;
+    rightForearm: EulerTriple;
+    rightHand: EulerTriple;
+  } | null>(null);
   const relaxTransitionRef = useRef<{
     progress: number;
-    from: Record<
-      'leftArm' | 'leftForearm' | 'leftHand' | 'rightArm' | 'rightForearm' | 'rightHand',
-      EulerTriple
-    > | null;
-  }>({ progress: 1, from: null });
+    from: typeof lastRelaxPoseRef.current;
+    to: typeof lastRelaxPoseRef.current;
+  }>({ progress: 1, from: null, to: null });
   const relaxContextRef = useRef<RelaxTransitionContext | null>(null);
 
   const shirtMaterial = useMemo(
@@ -1043,6 +1058,24 @@ export function StudentCharacter({
   const localNeckY = neckY - seatedOffsetY;
   const localHeadY = headY - seatedOffsetY;
   const localShoulderY = shoulderY - seatedOffsetY;
+  function capturePose() {
+    const torso = torsoRef.current;
+    const head = headRef.current;
+    const leftArm = leftArmRef.current, rightArm = rightArmRef.current;
+    const leftForearm = leftForearmRef.current, rightForearm = rightForearmRef.current;
+    const leftHand = leftHandRef.current, rightHand = rightHandRef.current;
+    if (!torso || !head || !leftArm || !rightArm || !leftForearm || !rightForearm || !leftHand || !rightHand) return null;
+    const rotation = (g: THREE.Group): EulerTriple => [g.rotation.x, g.rotation.y, g.rotation.z];
+    const height = (arm: THREE.Group) =>
+      shoulderHeight(seatedOffsetY, torso.rotation.x, arm.position.y, arm.position.z);
+    return {
+      torso: rotation(torso), head: rotation(head),
+      leftShoulderWorldY: height(leftArm), rightShoulderWorldY: height(rightArm),
+      leftArm: rotation(leftArm), rightArm: rotation(rightArm),
+      leftForearm: rotation(leftForearm), rightForearm: rotation(rightForearm),
+      leftHand: rotation(leftHand), rightHand: rotation(rightHand),
+    };
+  }
 
   useFrame(({ clock }, delta) => {
     const nextRelaxContext: RelaxTransitionContext = { activity, seated };
@@ -1056,31 +1089,16 @@ export function StudentCharacter({
       if (
         previousRelaxContext &&
         shouldBlendRelaxTransition(previousRelaxContext, nextRelaxContext) &&
-        leftArmRef.current &&
-        leftForearmRef.current &&
-        leftHandRef.current &&
-        rightArmRef.current &&
-        rightForearmRef.current &&
-        rightHandRef.current
+        lastRelaxPoseRef.current
       ) {
-        const capture = (group: THREE.Group): EulerTriple => [
-          group.rotation.x,
-          group.rotation.y,
-          group.rotation.z,
-        ];
         relaxTransition.progress = 0;
-        relaxTransition.from = {
-          leftArm: capture(leftArmRef.current),
-          leftForearm: capture(leftForearmRef.current),
-          leftHand: capture(leftHandRef.current),
-          rightArm: capture(rightArmRef.current),
-          rightForearm: capture(rightForearmRef.current),
-          rightHand: capture(rightHandRef.current),
-        };
+        // Each captured pose owns its arrays and survives subsequent JSX and frame updates.
+        relaxTransition.from = lastRelaxPoseRef.current;
       } else {
         relaxTransition.progress = 1;
         relaxTransition.from = null;
       }
+      relaxTransition.to = null;
       relaxContextRef.current = nextRelaxContext;
     }
     if (relaxTransition.from && relaxTransition.progress < 1) {
@@ -1088,7 +1106,11 @@ export function StudentCharacter({
       if (relaxTransition.progress >= 1) relaxTransition.from = null;
     }
 
-    const t = clock.getElapsedTime();
+    const t = clock.elapsedTime;
+    // Sample the head animation at the blend endpoint so live motion resumes in phase.
+    const headTime = relaxTransition.from
+      ? t + (1 - relaxTransition.progress) * RELAX_TRANSITION_DURATION_SECONDS
+      : t;
     const moveIntensity = walking
       ? movementRef
         ? movementRef.current.intensity
@@ -1100,6 +1122,8 @@ export function StudentCharacter({
     const isSprinting = Boolean(movementRef?.current.sprint && isMoving);
     const step = t * (isSprinting ? 10.8 : 8.5);
     const walkAmount = Math.min(1.22, moveIntensity * (isSprinting ? 1.15 : 1));
+    const armSwing = Math.sin(step) * 0.48 * walkAmount;
+    const walkingElbow = isMoving ? -0.25 : -0.06;
     const activeStudy = seated && isStudying ? 1 : 0.35;
 
     if (bodyRef.current) {
@@ -1109,12 +1133,12 @@ export function StudentCharacter({
 
     if (headRef.current) {
       headRef.current.rotation.y = 0;
-      headRef.current.rotation.z = Math.sin(t * 0.7) * (seated ? 0.015 : 0.022);
+      headRef.current.rotation.z = Math.sin(headTime * 0.7) * (seated ? 0.015 : 0.022);
       headRef.current.rotation.x = seated
         ? !activity || activity === 'study'
           ? (studyMode === 'lecture' ? 0.06 : 0.2) + Math.sin(t * 0.45) * 0.025
           : 0.04 + Math.sin(t * 0.5) * 0.02
-        : Math.sin(t * 0.6) * 0.02;
+        : Math.sin(headTime * 0.6) * 0.02;
     }
 
     const isDeskStudyPose = seated && (!activity || activity === 'study');
@@ -1202,18 +1226,13 @@ export function StudentCharacter({
         if (rightHandRef.current) rightHandRef.current.rotation.set(0.36, 0, 0);
       }
     } else {
-      if (leftArmRef.current) {
-        leftArmRef.current.rotation.set(0.03 + Math.sin(step) * 0.48 * walkAmount, 0, 0.05);
-      }
-      if (rightArmRef.current) {
-        rightArmRef.current.rotation.set(0.03 - Math.sin(step) * 0.48 * walkAmount, 0, -0.05);
-      }
-      if (leftForearmRef.current) {
-        leftForearmRef.current.rotation.set(isMoving ? -0.25 : -0.06, 0, 0);
-      }
-      if (rightForearmRef.current) {
-        rightForearmRef.current.rotation.set(isMoving ? -0.25 : -0.06, 0, 0);
-      }
+      // The standing pose is fixed. Layer the live gait over it after a Relax blend.
+      const swing = relaxTransition.from ? 0 : armSwing;
+      const elbow = relaxTransition.from ? -0.06 : walkingElbow;
+      leftArmRef.current?.rotation.set(0.03 + swing, 0, 0.05);
+      rightArmRef.current?.rotation.set(0.03 - swing, 0, -0.05);
+      leftForearmRef.current?.rotation.set(elbow, 0, 0);
+      rightForearmRef.current?.rotation.set(elbow, 0, 0);
       if (leftHandRef.current) {
         leftHandRef.current.rotation.set(0, 0, 0);
       }
@@ -1468,23 +1487,52 @@ export function StudentCharacter({
       if (rightForearmRef.current) rightForearmRef.current.rotation.set(-0.78, 0.1, 0);
       if (leftHandRef.current) leftHandRef.current.rotation.set(0.4, 0, -0.2);
       if (rightHandRef.current) rightHandRef.current.rotation.set(0.4, 0, 0.2);
-      if (headRef.current) headRef.current.rotation.x = 0.2 + Math.sin(t * 0.7) * 0.025;
+      if (headRef.current) headRef.current.rotation.x = 0.2 + Math.sin(headTime * 0.7) * 0.025;
     }
-    if (activity === 'rest' && headRef.current) headRef.current.rotation.x = -0.08 + 0.03 * Math.sin(t);
+    if (activity === 'rest' && headRef.current) headRef.current.rotation.x = -0.08 + 0.03 * Math.sin(headTime);
 
-    if (relaxTransition.from && relaxTransition.progress < 1) {
-      const blendGroup = (group: THREE.Group | null, start: EulerTriple) => {
-        if (!group) return;
-        const target: EulerTriple = [group.rotation.x, group.rotation.y, group.rotation.z];
-        const [x, y, z] = blendRelaxEuler(start, target, relaxTransition.progress);
-        group.rotation.set(x, y, z);
-      };
-      blendGroup(leftArmRef.current, relaxTransition.from.leftArm);
-      blendGroup(leftForearmRef.current, relaxTransition.from.leftForearm);
-      blendGroup(leftHandRef.current, relaxTransition.from.leftHand);
-      blendGroup(rightArmRef.current, relaxTransition.from.rightArm);
-      blendGroup(rightForearmRef.current, relaxTransition.from.rightForearm);
-      blendGroup(rightHandRef.current, relaxTransition.from.rightHand);
+    if (leftArmRef.current) leftArmRef.current.position.y = localShoulderY;
+    if (rightArmRef.current) rightArmRef.current.position.y = localShoulderY;
+
+    if (relaxTransition.from) {
+      // Snapshot all destination channels after the normal pose writers and before
+      // applying any interpolation. Interruptions start from the last displayed pose.
+      const to = relaxTransition.to ??= capturePose();
+      const { from, progress } = relaxTransition;
+      if (to) {
+        const blendGroup = (group: THREE.Group | null, start: EulerTriple, end: EulerTriple) => {
+          group?.rotation.set(...blendRelaxEuler(start, end, progress));
+        };
+        blendGroup(torsoRef.current, from.torso, to.torso);
+        const tilt = torsoRef.current?.rotation.x ?? seatedLeanX;
+        const setHeight = (arm: THREE.Group | null, start: number, end: number) => {
+          if (arm) {
+            const height = blendRelaxScalar(start, end, progress);
+            arm.position.y = shoulderLocalY(height, seatedOffsetY, tilt, shoulderZ);
+          }
+        };
+        setHeight(leftArmRef.current, from.leftShoulderWorldY, to.leftShoulderWorldY);
+        setHeight(rightArmRef.current, from.rightShoulderWorldY, to.rightShoulderWorldY);
+        blendGroup(headRef.current, from.head, to.head);
+        blendGroup(leftArmRef.current, from.leftArm, to.leftArm);
+        blendGroup(rightArmRef.current, from.rightArm, to.rightArm);
+        blendGroup(leftForearmRef.current, from.leftForearm, to.leftForearm);
+        blendGroup(rightForearmRef.current, from.rightForearm, to.rightForearm);
+        blendGroup(leftHandRef.current, from.leftHand, to.leftHand);
+        blendGroup(rightHandRef.current, from.rightHand, to.rightHand);
+        if (!seated && !activity) {
+          const weight = easeRelaxTransition(progress);
+          const swing = armSwing * weight;
+          if (leftArmRef.current) leftArmRef.current.rotation.x += swing;
+          if (rightArmRef.current) rightArmRef.current.rotation.x -= swing;
+          const elbowOffset = (walkingElbow - (-0.06)) * weight;
+          if (leftForearmRef.current) leftForearmRef.current.rotation.x += elbowOffset;
+          if (rightForearmRef.current) rightForearmRef.current.rotation.x += elbowOffset;
+        }
+      }
+    }
+    if (activity === 'read' || activity === 'rest' || (!activity && !seated)) {
+      lastRelaxPoseRef.current = capturePose();
     }
 
     if (activity === 'sleep') {

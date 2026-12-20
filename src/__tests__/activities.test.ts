@@ -1,5 +1,8 @@
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
 import * as THREE from 'three';
+import { createElement } from 'react';
+import { act, createRoot, extend, type RootState } from '@react-three/fiber';
+import { createSharedAssets, StudentCharacter } from '../components/Library3D';
 import { benchPose, nearby, nearbyBench, poseFor, positionAt, transform } from '../campus/activities';
 import { initialLayout } from '../campus/catalog';
 import { CAMPUS_BENCHES, findCampusBench } from '../campus/world';
@@ -28,6 +31,7 @@ import {
   RELAX_TRANSITION_DURATION_SECONDS,
   SEATED_RELAX_POSE,
   blendRelaxEuler,
+  blendRelaxScalar,
   easeRelaxTransition,
   shouldBlendRelaxTransition,
   shortestAngleDelta,
@@ -152,11 +156,24 @@ it('supports approaching, sitting, and syncing on all outdoor campus benches', (
   const pose = benchPose(plazaBench);
   expect(pose.action).toBe('read');
   expect(pose.item?.id).toBe('bench-0');
+  expect(pose.seat).toBe('middle');
   expect(benchPose(plazaBench, false).action).toBe('rest');
 
   const seated = transform({ x: plazaBench.x, z: plazaBench.z + 1, yaw: Math.PI }, pose);
   expect(seated.seated).toBe(true);
   expect(seated.yaw).toBeCloseTo((plazaBench.turn * Math.PI) / 2, 5);
+  const leftSeated = transform(
+    { x: plazaBench.x, z: plazaBench.z + 1, yaw: Math.PI },
+    benchPose(plazaBench, true, 'left'),
+  );
+  const rightSeated = transform(
+    { x: plazaBench.x, z: plazaBench.z + 1, yaw: Math.PI },
+    benchPose(plazaBench, true, 'right'),
+  );
+  expect(leftSeated.x).toBeCloseTo(seated.x - 0.78, 5);
+  expect(rightSeated.x).toBeCloseTo(seated.x + 0.78, 5);
+  expect(leftSeated.z).toBeCloseTo(seated.z, 5);
+  expect(rightSeated.z).toBeCloseTo(seated.z, 5);
 
   const eastBench = CAMPUS_BENCHES.find((b) => b.turn === 3)!;
   expect(findCampusBench(eastBench.id)).toBeDefined();
@@ -708,6 +725,20 @@ it('eases Relax arm transitions with shortest Euler angles only for read, rest a
   expect(Math.abs(shortestAngleDelta(wrappedEnd[0], wrappedTo[0]))).toBeLessThan(1e-9);
   expect(wrappedEnd[1]).toBeCloseTo(wrappedTo[1], 6);
 
+  // Full-body Relax blends: shoulder world height (read/rest/standing), torso lean, and head orientation.
+  expect(blendRelaxScalar(1.13, 1.06, 0)).toBeCloseTo(1.13, 6);
+  expect(blendRelaxScalar(1.13, 1.06, 0.5)).toBeCloseTo(1.095, 6);
+  expect(blendRelaxScalar(1.13, 1.06, 1)).toBeCloseTo(1.06, 6);
+  expect(blendRelaxScalar(1.26, 1.06, 0.5)).toBeCloseTo(1.16, 6);
+  expect(blendRelaxScalar(1.26, 1.06, -0.5)).toBeCloseTo(1.26, 6);
+  expect(blendRelaxScalar(1.26, 1.06, 1.5)).toBeCloseTo(1.06, 6);
+  expect(blendRelaxScalar(Number.NaN, 1.06, 0.5)).toBe(1.06);
+
+  const torsoMid = blendRelaxEuler([0.05, 0, 0], [-0.04, 0, 0], 0.5);
+  expect(torsoMid[0]).toBeCloseTo(0.005, 6);
+  const headMid = blendRelaxEuler([0.2, 0, 0], [-0.08, 0, 0], 0.5);
+  expect(headMid[0]).toBeCloseTo(0.06, 6);
+
   const context = (activity: string | undefined, seated: boolean) => ({ activity, seated });
   expect(shouldBlendRelaxTransition(context('read', true), context('rest', true))).toBe(true);
   expect(shouldBlendRelaxTransition(context('rest', true), context('read', true))).toBe(true);
@@ -725,6 +756,67 @@ it('eases Relax arm transitions with shortest Euler angles only for read, rest a
     expect(shouldBlendRelaxTransition(context(activity, true), context('read', true))).toBe(false);
     expect(shouldBlendRelaxTransition(context(activity, true), context('rest', true))).toBe(false);
     expect(shouldBlendRelaxTransition(context(activity, false), context(undefined, false))).toBe(false);
+  }
+});
+
+it('blends rendered shoulders and arm rotations continuously across a reversed Relax transition', async () => {
+  // Run the real frame callbacks and JSX commits with an inert drawing surface.
+  const canvas = { getContext: () => null } as unknown as HTMLCanvasElement;
+  vi.stubGlobal('document', { createElement: () => canvas });
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  extend(THREE);
+  const assets = createSharedAssets();
+  let state: RootState;
+  const root = createRoot(canvas).configure({
+    frameloop: 'never', onCreated: (rootState) => { state = rootState; },
+    size: { width: 1, height: 1, top: 0, left: 0 },
+    gl: () => ({ render() {}, setPixelRatio() {}, setSize() {} }),
+  });
+  const pose = async (activity?: string) => {
+    await act(async () => {
+      root.render(createElement(StudentCharacter, { assets, color: 'blue', seated: !!activity, activity }));
+    });
+  };
+  try {
+    await pose('read');
+    const arm = state!.scene.getObjectByProperty('geometry', assets.upperArmGeo)!.parent!;
+    const head = state!.scene.getObjectByProperty('geometry', assets.headGeo)!.parent!;
+    const height = () => arm.getWorldPosition(new THREE.Vector3()).y;
+    const frame = (time: number) => state.advance(time, false);
+    frame(0);
+    const readY = height();
+    const restY = 0.56 + Math.cos(-0.04) * (1.06 - 0.56) - Math.sin(-0.04) * 0.02;
+    const readArm = arm.rotation.x;
+    await pose('rest');
+    frame(0);
+    expect(height()).toBeCloseTo(readY, 10);
+    frame(0.08);
+    const restHead = -0.08 + 0.03 * Math.sin(0.32);
+    expect(head.rotation.x).toBeCloseTo(0.2 + (restHead - 0.2) * easeRelaxTransition(0.25), 10);
+    frame(0.16);
+    expect(head.rotation.x).toBeCloseTo((0.2 + restHead) / 2, 10);
+    const midY = (readY + restY) / 2;
+    expect(height()).toBeCloseTo(midY, 10);
+    const midArm = (readArm + SEATED_RELAX_POSE.leftArmRot[0]) / 2;
+    expect(arm.rotation.x).toBeCloseTo(midArm, 10);
+
+    await pose();
+    frame(0.16);
+    expect(height()).toBeCloseTo(midY, 10);
+    expect(arm.rotation.x).toBeCloseTo(midArm, 10);
+    frame(0.32);
+    expect(height()).toBeCloseTo((midY + 1.26) / 2, 10);
+    frame(0.48);
+    expect(height()).toBeCloseTo(1.26, 10);
+    expect(arm.rotation.x).toBeCloseTo(0.03, 10);
+    expect(head.rotation.x).toBeCloseTo(Math.sin(0.48 * 0.6) * 0.02, 10);
+    expect(arm.parent!.rotation.x).toBeCloseTo(0, 10);
+    frame(0.50);
+    expect(height()).toBeCloseTo(1.26, 10);
+  } finally {
+    await act(async () => root.unmount());
+    assets.dispose();
+    vi.unstubAllGlobals();
   }
 });
 

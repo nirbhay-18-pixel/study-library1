@@ -6,11 +6,14 @@ import {
   CAMPUS_FOYER_TRIGGER_Z,
   DOOR_AUTO_CLOSE_MS,
   DOOR_PASS_CLOSE_MS,
+  PLAYER_COLLISION_RADIUS,
   doors,
   getCampusElevation,
   getInteriorDoorElevation,
+  isClearOfPlayers,
   plaza,
   walk,
+  type PlayerCollider,
 } from '../campus/world';
 import { initialLayout, interior } from '../campus/catalog';
 import { benchPose } from '../campus/activities';
@@ -108,4 +111,104 @@ it('auto-closes doors under 30s and gates Relax Room door exit & stairs cleanly'
   const closedReentry = { x: -9, z: CAMPUS_DOOR_EXIT_COURTYARD_Z };
   for (let i = 0; i < 25; i++) walk(closedReentry, 0, -0.2, plaza, 0);
   expect(closedReentry.z).toBeGreaterThan(-7.25);
+});
+
+it('preserves the solo wall slide when a peer is outside the swept path', () => {
+  const world = { width: 10, length: 10, obstacles: [] };
+  const solo = { x: 4.5, z: 0 };
+  const multiplayer = { ...solo };
+  walk(solo, 0.2, 0.1, world);
+  walk(multiplayer, 0.2, 0.1, world, 0, [{ prevX: 0, prevZ: 0, x: 0, z: 1 }]);
+  expect(multiplayer).toEqual(solo);
+  expect(solo).toEqual({ x: 4.5, z: 0.1 });
+});
+
+it('prevents walking through remote players from both directions and slides smoothly around them', () => {
+  const openWorld = { width: 20, length: 20, obstacles: [] };
+  const minDist = PLAYER_COLLISION_RADIUS * 2;
+  const stationary = (x: number, z: number): PlayerCollider => ({ prevX: x, prevZ: z, x, z });
+
+  // Approach from the left (+X) into a peer at (0, 0).
+  const fromLeft = { x: -1.5, z: 0 };
+  for (let i = 0; i < 30; i++) walk(fromLeft, 0.1, 0, openWorld, 0, [stationary(0, 0)]);
+  expect(fromLeft.x).toBeLessThanOrEqual(-minDist + 1e-5);
+  expect(Math.hypot(fromLeft.x, fromLeft.z)).toBeGreaterThanOrEqual(minDist - 1e-4);
+
+  // Approach from the right (-X) into a peer at (0, 0).
+  const fromRight = { x: 1.5, z: 0 };
+  for (let i = 0; i < 30; i++) walk(fromRight, -0.1, 0, openWorld, 0, [stationary(0, 0)]);
+  expect(fromRight.x).toBeGreaterThanOrEqual(minDist - 1e-5);
+  expect(Math.hypot(fromRight.x, fromRight.z)).toBeGreaterThanOrEqual(minDist - 1e-4);
+
+  // Single-substep diagonal slide verifies exact inward-normal removal in both directions.
+  const tangentLeft = { x: -minDist, z: 0 };
+  walk(tangentLeft, 0.05, 0.05, openWorld, 0, [stationary(0, 0)]);
+  expect(tangentLeft.x).toBeCloseTo(-minDist, 10);
+  expect(tangentLeft.z).toBeCloseTo(0.05, 10);
+
+  const tangentRight = { x: minDist, z: 0 };
+  walk(tangentRight, -0.05, 0.05, openWorld, 0, [stationary(0, 0)]);
+  expect(tangentRight.x).toBeCloseTo(minDist, 10);
+  expect(tangentRight.z).toBeCloseTo(0.05, 10);
+
+  // Multi-substep diagonal slide curves smoothly around the circular collider from both sides.
+  const diagLeft = { x: -minDist, z: 0 };
+  walk(diagLeft, 0.15, 0.15, openWorld, 0, [stationary(0, 0)]);
+  expect(diagLeft.x).toBeLessThan(0);
+  expect(Math.hypot(diagLeft.x, diagLeft.z)).toBeGreaterThanOrEqual(minDist - 1e-4);
+  expect(diagLeft.z).toBeGreaterThan(0.14);
+
+  const diagRight = { x: minDist, z: 0 };
+  walk(diagRight, -0.15, 0.15, openWorld, 0, [stationary(0, 0)]);
+  expect(diagRight.x).toBeGreaterThan(0);
+  expect(Math.hypot(diagRight.x, diagRight.z)).toBeGreaterThanOrEqual(minDist - 1e-4);
+  expect(diagRight.z).toBeGreaterThan(0.14);
+
+  // Diagonal slide along Z from both sides (-Z and +Z).
+  const diagSouth = { x: 0, z: minDist };
+  walk(diagSouth, 0.15, -0.15, openWorld, 0, [stationary(0, 0)]);
+  expect(diagSouth.z).toBeGreaterThan(0);
+  expect(Math.hypot(diagSouth.x, diagSouth.z)).toBeGreaterThanOrEqual(minDist - 1e-4);
+  expect(diagSouth.x).toBeGreaterThan(0.14);
+
+  const diagNorth = { x: 0, z: -minDist };
+  walk(diagNorth, -0.15, 0.15, openWorld, 0, [stationary(0, 0)]);
+  expect(diagNorth.z).toBeLessThan(0);
+  expect(Math.hypot(diagNorth.x, diagNorth.z)).toBeGreaterThanOrEqual(minDist - 1e-4);
+  expect(diagNorth.x).toBeLessThan(-0.14);
+});
+
+it('prevents tunnelling with relative swept substeps and allows escaping overlaps without trapping', () => {
+  const openWorld = { width: 20, length: 20, obstacles: [] };
+  const minDist = PLAYER_COLLISION_RADIUS * 2;
+
+  // Large low-FPS local step aimed straight through a stationary peer must stop before passing through.
+  const fastLocal = { x: -1.5, z: 0 };
+  walk(fastLocal, 3.0, 0, openWorld, 0, [{ prevX: 0, prevZ: 0, x: 0, z: 0 }]);
+  expect(fastLocal.x).toBeLessThan(0);
+  expect(Math.hypot(fastLocal.x, fastLocal.z)).toBeGreaterThanOrEqual(minDist - 1e-4);
+
+  // Relative swept check catches a fast remote peer crossing a local step.
+  const localCrossing = { x: -0.9, z: 0 };
+  const movingRemote: PlayerCollider = { prevX: 0.9, prevZ: 0, x: -0.9, z: 0 };
+  walk(localCrossing, 1.8, 0, openWorld, 0, [movingRemote]);
+  expect(localCrossing.x).toBeLessThan(0.9);
+  expect(localCrossing.x).toBeGreaterThanOrEqual(-0.9);
+
+  // Existing overlap: moving away is allowed immediately; moving deeper slides tangentially; standing still never teleports.
+  const overlapping = { x: -0.1, z: 0 };
+  walk(overlapping, 0, 0, openWorld, 0, [{ prevX: 0, prevZ: 0, x: 0, z: 0 }]);
+  expect(overlapping).toEqual({ x: -0.1, z: 0 });
+  walk(overlapping, -0.2, 0, openWorld, 0, [{ prevX: 0, prevZ: 0, x: 0, z: 0 }]);
+  expect(overlapping.x).toBeCloseTo(-0.3, 6);
+
+  const overlapSlide = { x: -0.2, z: 0 };
+  const initialOverlapDist = Math.hypot(overlapSlide.x, overlapSlide.z);
+  walk(overlapSlide, 0.05, 0.05, openWorld, 0, [{ prevX: 0, prevZ: 0, x: 0, z: 0 }]);
+  expect(Math.hypot(overlapSlide.x, overlapSlide.z)).toBeGreaterThanOrEqual(initialOverlapDist - 1e-6);
+  expect(overlapSlide.z).toBeCloseTo(0.05, 6);
+
+  // Stand-up clear-spot helper reports occupied vs clear spots accurately.
+  expect(isClearOfPlayers({ x: 0, z: 0 }, [{ prevX: 0.4, prevZ: 0, x: 0.4, z: 0 }])).toBe(false);
+  expect(isClearOfPlayers({ x: 0, z: 0 }, [{ prevX: 0.8, prevZ: 0, x: 0.8, z: 0 }])).toBe(true);
 });

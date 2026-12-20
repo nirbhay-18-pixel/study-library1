@@ -16,6 +16,22 @@ import {
   getThrowCushionGeometry,
 } from './sleepPose';
 import type { Peer } from './useNetwork';
+import {
+  SOFA_BASE_BOTTOM_Y,
+  SOFA_BASE_DEPTH,
+  SOFA_BASE_TOP_Y,
+  SOFA_CUSHION_CENTER_Z,
+  SOFA_CUSHION_DEPTH,
+  SOFA_CUSHION_HEIGHT,
+  SOFA_CUSHION_TOP_Y,
+  SOFA_CUSHION_WIDTH,
+  SOFA_LUMBAR_CENTER_Y,
+  SOFA_LUMBAR_CENTER_Z,
+  SOFA_LUMBAR_DEPTH,
+  SOFA_LUMBAR_HEIGHT,
+  SOFA_LUMBAR_WIDTH,
+  SOFA_SEAT_X,
+} from './seating';
 
 function furnish(k: ReturnType<typeof kit>, { kind, x, z, turn }: Item, lightsOff = false) {
   const [w, d] = catalog[kind],
@@ -109,14 +125,38 @@ function furnish(k: ReturnType<typeof kit>, { kind, x, z, turn }: Item, lightsOf
     piece(0, 0.682, 0.02, w - 0.1, 0.008, d - 0.3, '#faf5ea');
   } else if (kind === 'sofa') {
     for (const sx of [-1.05, 1.05])
-      for (const sz of [-0.42, 0.42]) piece(sx, 0.08, sz, 0.1, 0.16, 0.1, walnut);
-    piece(0, 0.28, 0, w, 0.3, d, sage);
-    for (const s of [-0.62, 0.62]) piece(s, 0.47, 0.08, 1.04, 0.16, 0.92, '#298784');
-    piece(0, 0.84, -0.44, w, 0.74, 0.28, sage);
+      for (const sz of [-0.2, 0.2]) piece(sx, 0.08, sz, 0.1, 0.16, 0.1, walnut);
+    piece(
+      0,
+      (SOFA_BASE_BOTTOM_Y + SOFA_BASE_TOP_Y) / 2,
+      0,
+      w,
+      SOFA_BASE_TOP_Y - SOFA_BASE_BOTTOM_Y,
+      SOFA_BASE_DEPTH,
+      sage,
+    );
     for (const s of [-1, 1]) {
-      piece(s * 1.16, 0.64, 0, 0.24, 0.52, d, sage);
-      piece(s * 0.82, 0.72, -0.18, 0.38, 0.42, 0.2, s < 0 ? brass : coral);
+      piece(
+        s * SOFA_SEAT_X,
+        SOFA_CUSHION_TOP_Y - SOFA_CUSHION_HEIGHT / 2,
+        SOFA_CUSHION_CENTER_Z,
+        SOFA_CUSHION_WIDTH,
+        SOFA_CUSHION_HEIGHT,
+        SOFA_CUSHION_DEPTH,
+        '#298784',
+      );
     }
+    piece(
+      0,
+      SOFA_LUMBAR_CENTER_Y,
+      SOFA_LUMBAR_CENTER_Z,
+      SOFA_LUMBAR_WIDTH,
+      SOFA_LUMBAR_HEIGHT,
+      SOFA_LUMBAR_DEPTH,
+      sage,
+    );
+    piece(0, 0.84, -0.44, w, 0.74, 0.28, sage);
+    for (const s of [-1, 1]) piece(s * 1.16, 0.64, 0, 0.24, 0.52, d, sage);
   } else {
     const seat = kind === 'chair',
       y = seat ? 0.5 : 0.87;
