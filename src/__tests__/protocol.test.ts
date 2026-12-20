@@ -1,5 +1,5 @@
 import { expect, it } from 'vitest';
-import { packet, verify, verifier } from '../campus/protocol';
+import { packet, verify, verifier, type Frame } from '../campus/protocol';
 import { encode } from '../campus/rooms';
 it('binds movement to the room, signer, account and payload', async () => {
   const pair = await crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, false, [
@@ -53,10 +53,31 @@ it('binds movement to the room, signer, account and payload', async () => {
   ).toBeUndefined();
   expect(
     await verify(
-      await packet({ ...frame, activity: 'eat', foodAt: -5 }, pair.privateKey),
+      await packet({ ...frame, seat: 'top' as unknown as Frame['seat'] }, pair.privateKey),
       'plaza',
       lookup,
     ),
+  ).toBeUndefined();
+  const benchFrame = {
+    ...frame,
+    x: -5.5,
+    z: -3.1,
+    activity: 'read' as const,
+    item: 'bench-0',
+    seat: 'left' as const,
+  };
+  expect(await verify(await packet(benchFrame, pair.privateKey), 'plaza', lookup)).toEqual(benchFrame);
+  const sofaFrame = { ...frame, activity: 'rest' as const, item: 'base6', seat: 'right' as const };
+  expect(await verify(await packet(sofaFrame, pair.privateKey), 'plaza', lookup)).toEqual(sofaFrame);
+  expect(
+    await verify(
+      await packet({ ...benchFrame, seat: 'middle' as const }, pair.privateKey),
+      'plaza',
+      lookup,
+    ),
+  ).toEqual({ ...benchFrame, seat: 'middle' });
+  expect(
+    await verify(await packet({ ...frame, activity: 'eat', foodAt: -5 }, pair.privateKey), 'plaza', lookup),
   ).toBeUndefined();
   expect(
     await verify(

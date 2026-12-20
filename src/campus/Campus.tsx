@@ -23,17 +23,21 @@ import {
   CAMPUS_FOYER_TRIGGER_Z,
   DOOR_AUTO_CLOSE_MS,
   DOOR_PASS_CLOSE_MS,
+  benchToItem,
   distance,
   doors,
+  findCampusBench,
   getCampusElevation,
   getInteriorDoorElevation,
+  isClearOfPlayers,
   plaza,
   walk,
+  type PlayerCollider,
   type World,
 } from './world';
 import { Scenery } from './Scenery';
-import { useNetwork } from './useNetwork';
-import { Peers } from './Peers';
+import { useNetwork, type Peer } from './useNetwork';
+import { PEER_STALE_MS, Peers, type SmoothedPeerState } from './Peers';
 import { Activities } from './ActivityPanel';
 import {
   benchPose,
@@ -44,10 +48,19 @@ import {
   transform,
   type Pose,
 } from './activities';
+import { SeatPicker } from './SeatPicker';
+import {
+  defaultSeatFor,
+  hasOtherSeatOccupant,
+  seatChoices,
+  seatKindForItem,
+  seatToken,
+  type SeatSlot,
+} from './seating';
 import { Builder } from './Builder';
 import { Directory, RoomInfo } from './Directory';
 import { admit, loungeId, rpc, type Room, type TV, type Visit } from './rooms';
-import { catalog, initialLayout, bounds, type Layout } from './catalog';
+import { catalog, initialLayout, bounds, type Item, type Layout } from './catalog';
 import { Interior, Screen, ServedDish, SleepBlanket } from './Interior';
 import { SLEEP_BODY_TRANSFORM, stepSleepTransition } from './sleepPose';
 import './campus.css';
@@ -74,6 +87,49 @@ type AutoWalk = {
   mode: 'enter' | 'exit' | 'room-exit';
 };
 
+function collectActivePlayerColliders(
+  peers: ReadonlyMap<string, Peer>,
+  smoothedPeers: ReadonlyMap<string, SmoothedPeerState>,
+  layout: Layout | null,
+  roomId?: string,
+  rosterIds?: ReadonlySet<string>,
+  now = Date.now(),
+): PlayerCollider[] | undefined {
+  if (peers.size === 0) return undefined;
+  let colliders: PlayerCollider[] | undefined;
+  for (const peer of peers.values()) {
+    if (!Number.isFinite(peer.x) || !Number.isFinite(peer.z)) continue;
+    if (!Number.isFinite(peer.seen) || now - peer.seen >= PEER_STALE_MS) continue;
+    if (roomId !== undefined && peer.room !== roomId) continue;
+    if (rosterIds !== undefined && !rosterIds.has(peer.id)) continue;
+
+    const smoothed = smoothedPeers.get(peer.id);
+    if (smoothed && (roomId === undefined || smoothed.room === roomId)) {
+      if (smoothed.sleeping) continue;
+      if (!colliders) colliders = [];
+      colliders.push({
+        prevX: smoothed.prevX,
+        prevZ: smoothed.prevZ,
+        x: smoothed.x,
+        z: smoothed.z,
+      });
+      continue;
+    }
+
+    const item = layout ? layout.items.find((i) => i.id === peer.item) : findCampusBench(peer.item);
+    const body = transform(peer, peer.activity ? { action: peer.activity, item, seat: peer.seat } : null);
+    if (body.sleeping) continue;
+    if (!colliders) colliders = [];
+    colliders.push({
+      prevX: body.x,
+      prevZ: body.z,
+      x: body.x,
+      z: body.z,
+    });
+  }
+  return colliders;
+}
+
 function Walker({
   p,
   world,
@@ -84,6 +140,9 @@ function Walker({
   food,
   foodAt,
   peers,
+  roomId,
+  rosterIds,
+  smoothedPeersRef,
   cameraTargetRef,
   cameraYawRef,
   doorMaskRef,
@@ -98,6 +157,9 @@ function Walker({
   onAutoWalkDone,
 }: {
   peers: ReturnType<typeof useNetwork>['peers'];
+  roomId?: string;
+  rosterIds?: ReadonlySet<string>;
+  smoothedPeersRef: MutableRefObject<Map<string, SmoothedPeerState>>;
   layout: Layout | null;
   pose: Pose | null;
   food: string;
@@ -224,7 +286,14 @@ function Walker({
       } else if (p.z < world.length / 2 - 1.65) {
         autoOpenedRoomRef.current = false;
       }
-      walk(p, worldX * step, worldZ * step, world, walkMask);
+      const playerColliders = collectActivePlayerColliders(
+        peers.current,
+        smoothedPeersRef.current,
+        layout,
+        roomId,
+        rosterIds,
+      );
+      walk(p, worldX * step, worldZ * step, world, walkMask, playerColliders);
       p.yaw += shortestAngleDelta(p.yaw, characterYaw) * Math.min(1, dt * 16);
     } else if (!paused && autoWalkRef.current) {
       const aw = autoWalkRef.current;
@@ -392,7 +461,15 @@ function Walker({
         minDistance={0.85}
         maxDistance={layout ? 7.2 : 11.5}
       />
-      <Peers p={p} assets={assets} layout={layout} peers={peers} />
+      <Peers
+        p={p}
+        assets={assets}
+        layout={layout}
+        peers={peers}
+        roomId={roomId}
+        rosterIds={rosterIds}
+        smoothedPeersRef={smoothedPeersRef}
+      />
       {pose?.action === 'eat' && pose.item && (
         <ServedDish item={pose.item} food={food || 'Rice bowl'} foodAt={foodAt} />
       )}
@@ -432,6 +509,9 @@ export default function Campus({
   const user = useAuthStore((s) => s.user);
   const [visit, update] = useState<Visit | null>(null);
   const [pose, poseAs] = useState<Pose | null>(null);
+  const [seatPicker, setSeatPicker] = useState<Item | null>(null);
+  const plazaVisitRef = useRef<Visit | null>(null);
+  const smoothedPeersRef = useRef(new Map<string, SmoothedPeerState>());
   const [food, order] = useState('');
   const [foodAt, setFoodAt] = useState(0);
   const [lightsOff, setLightsOff] = useState(false);
@@ -531,10 +611,58 @@ export default function Campus({
   );
   const offset = useMemo(() => (visit ? visit.room.server_time - Date.now() : 0), [visit]);
   const item = layout?.items[target - 3];
-  async function act(action: string, value = 0) {
+  function rosterForSeatItem(targetItem: Pick<Item, 'id' | 'kind'>) {
+    return seatKindForItem(targetItem) === 'bench'
+      ? (plazaVisitRef.current?.room.roster ?? [])
+      : (visit?.room.roster ?? []);
+  }
+  function seatPoseFor(targetItem: Item, seat: SeatSlot): Pose {
+    const bench = CAMPUS_BENCHES.find((b) => b.id === targetItem.id);
+    return bench
+      ? benchPose(bench, true, seat)
+      : poseFor(targetItem, visit?.room.kind === 'study', seat);
+  }
+  async function claimSeat(targetItem: Item, seat: SeatSlot) {
+    if (!seatKindForItem(targetItem)) return act('sit');
+    return act('sit', 0, seatToken(targetItem.id, seat));
+  }
+  async function pickSeat(seat: SeatSlot) {
+    if (!seatPicker || busy) return;
+    const targetItem = seatPicker;
+    if (!(await claimSeat(targetItem, seat))) return;
+    setSeatPicker(null);
+    if (seatKindForItem(targetItem) === 'bench') {
+      const next = seatPoseFor(targetItem, seat);
+      if (cameraTargetRef.current.distance > 4.2) cameraTargetRef.current.distance = 3.2;
+      poseAs(next);
+    } else {
+      const next = seatPoseFor(targetItem, seat);
+      setRoomDoorState(false);
+      if (
+        ['sit', 'rest', 'eat', 'study'].includes(next.action) &&
+        cameraTargetRef.current.distance > 4.2
+      ) {
+        cameraTargetRef.current.distance = 3.2;
+      }
+      poseAs(next);
+    }
+  }
+  async function switchSeat(seat: SeatSlot) {
+    const targetItem = pose?.item;
+    if (!targetItem || busy || !seatKindForItem(targetItem) || pose?.seat === seat) return;
+    if (!(await claimSeat(targetItem, seat))) return;
+    setSeatPicker(null);
+    poseAs((prev) =>
+      prev && prev.item?.id === targetItem.id ? { ...prev, seat } : prev,
+    );
+  }
+  async function act(action: string, value = 0, itemToken?: string) {
     if (busy) return false;
     notify('');
-    if (!visit) {
+    const visitForAct =
+      visit ??
+      (action === 'sit' || action === 'stand' ? plazaVisitRef.current : null);
+    if (!visitForAct) {
       if (action === 'play' || action === 'pause')
         tune({ at: value, time: Date.now(), playing: action === 'play' });
       return true;
@@ -542,27 +670,34 @@ export default function Campus({
     wait(true);
     try {
       const room = await rpc<Room>('act', {
-        p_room: visit.room.id,
-        p_lease: visit.ticket.lease,
-        p_version: visit.room.version,
-        p_item: (pose?.item || item)?.id ?? null,
+        p_room: visitForAct.room.id,
+        p_lease: visitForAct.ticket.lease,
+        p_version: visitForAct.room.version,
+        p_item: itemToken ?? (pose?.item || item)?.id ?? null,
         p_action: action,
         p_value: value,
         p_x: p.x,
         p_z: p.z,
       });
+      if (visit) {
+        update((v) =>
+          v?.ticket === visit.ticket && v.room.server_time <= room.server_time
+            ? { room, ticket: v.ticket }
+            : v,
+        );
+      } else {
+        network.accept(room);
+      }
       network.signal();
-      update((v) =>
-        v?.ticket === visit.ticket && v.room.server_time <= room.server_time
-          ? { room, ticket: v.ticket }
-          : v,
-      );
       return true;
     } catch (e) {
       const err = e as Error & { code?: string };
       notify(err.message);
       if (err.code === '42501') {
-        expiredVisitRef.current?.();
+        if (visit) expiredVisitRef.current?.();
+        else await network.refresh();
+      } else {
+        await network.refresh();
       }
       return false;
     } finally {
@@ -570,10 +705,18 @@ export default function Campus({
     }
   }
   function ensureStandSpotClear() {
+    const colliders = collectActivePlayerColliders(
+      network.peers.current,
+      smoothedPeersRef.current,
+      layout,
+      activeRoomId,
+      activeRosterIds,
+    );
     const isBlocked = (x: number, z: number) =>
       Math.abs(x) > world.width / 2 - 0.35 ||
       Math.abs(z) > world.length / 2 - 0.35 ||
-      world.obstacles.some((b) => distance({ x, z }, b) <= 0.3);
+      world.obstacles.some((b) => distance({ x, z }, b) <= 0.3) ||
+      !isClearOfPlayers({ x, z }, colliders);
     if (!isBlocked(p.x, p.z)) return;
     for (const r of [0.45, 0.75, 1.1]) {
       for (let i = 0; i < 8; i++) {
@@ -593,6 +736,7 @@ export default function Campus({
     const activePose = pose;
     // Always stand the character up immediately outdoors & clear controls so UI never locks seated.
     poseAs(null);
+    setSeatPicker(null);
     order('');
     setFoodAt(0);
     setLightsOff(false);
@@ -601,8 +745,9 @@ export default function Campus({
     if (activePose.action === 'sleep' && activePose.item) {
       p.yaw = Math.atan2(p.x - activePose.item.x, p.z - activePose.item.z);
     }
-    if (activePose.item && visit && activePose.action !== 'watch') {
-      const shouldQuitConsole = activePose.action === 'play' && !visit.room.game?.winner;
+    const releaseVisit = visit ?? plazaVisitRef.current;
+    if (activePose.item && releaseVisit && activePose.action !== 'watch') {
+      const shouldQuitConsole = activePose.action === 'play' && !visit?.room.game?.winner;
       if (activePose.action !== 'play' || shouldQuitConsole) {
         await act(activePose.action === 'play' ? 'quit' : 'stand');
       }
@@ -624,6 +769,7 @@ export default function Campus({
     cameraTargetRef.current = { ...DEFAULT_INDOOR_CAMERA };
     cameraYawRef.current = DEFAULT_INDOOR_CAMERA.yaw;
     setRoomDoorState(true, 2_400);
+    setSeatPicker(null);
     poseAs(null);
     order('');
     setFoodAt(0);
@@ -655,6 +801,7 @@ export default function Campus({
       mode: 'exit',
     };
     poseAs(null);
+    setSeatPicker(null);
     order('');
     setFoodAt(0);
     setLightsOff(false);
@@ -671,6 +818,7 @@ export default function Campus({
     // Study Library Blackboards sit along +Z while Plaza buildings face -Z, so rotate 180 deg to look forward into the hall
     cameraTargetRef.current = { yaw: Math.PI, pitch: 0.24, distance: 3.1 };
     cameraYawRef.current = Math.PI;
+    setSeatPicker(null);
     close();
     openLibrary(true);
   }
@@ -694,15 +842,31 @@ export default function Campus({
     }
   }
   async function enter() {
-    if (busy || pose) return;
+    if (busy || pose || seatPicker) return;
     if (layout && target < 2) return;
     if (!layout && target >= 3) {
       const bench = CAMPUS_BENCHES[target - 3];
       if (bench) {
-        if (cameraTargetRef.current.distance > 4.2) {
-          cameraTargetRef.current.distance = 3.2;
+        const benchItem = benchToItem(bench);
+        const roster = rosterForSeatItem(benchItem);
+        const selfId = user?.id;
+        if (!hasOtherSeatOccupant(benchItem, roster, selfId)) {
+          const seat = defaultSeatFor(benchItem);
+          if (await claimSeat(benchItem, seat)) {
+            if (cameraTargetRef.current.distance > 4.2) {
+              cameraTargetRef.current.distance = 3.2;
+            }
+            poseAs(benchPose(bench, true, seat));
+          } else {
+            setSeatPicker(benchItem);
+          }
+        } else if (
+          seatChoices(benchItem, roster, selfId).some((c) => !c.occupied && !c.current)
+        ) {
+          setSeatPicker(benchItem);
+        } else {
+          notify('All seats occupied');
         }
-        poseAs(benchPose(bench));
       }
       return;
     }
@@ -713,6 +877,29 @@ export default function Campus({
     )
       return;
     if (item && layout && nearby(p, layout) === target) {
+      if (seatKindForItem(item) === 'sofa') {
+        const roster = rosterForSeatItem(item);
+        const selfId = user?.id;
+        if (!hasOtherSeatOccupant(item, roster, selfId)) {
+          const seat = defaultSeatFor(item);
+          if (await claimSeat(item, seat)) {
+            setRoomDoorState(false);
+            if (cameraTargetRef.current.distance > 4.2) {
+              cameraTargetRef.current.distance = 3.2;
+            }
+            poseAs(poseFor(item, visit?.room.kind === 'study', seat));
+          } else {
+            setSeatPicker(item);
+          }
+        } else if (
+          seatChoices(item, roster, selfId).some((c) => !c.occupied && !c.current)
+        ) {
+          setSeatPicker(item);
+        } else {
+          notify('All seats occupied');
+        }
+        return;
+      }
       const next = poseFor(item, visit?.room.kind === 'study');
       if (['watch', 'play'].includes(next.action) || (await act('sit'))) {
         setRoomDoorState(false);
@@ -795,6 +982,7 @@ export default function Campus({
     changed: (room) => {
       if (!visit) return;
       if (room.version !== visit.room.version) {
+        setSeatPicker(null);
         poseAs(null);
         order('');
         setFoodAt(0);
@@ -810,6 +998,36 @@ export default function Campus({
       notify('Room lease expired. Join again from Rooms.');
     },
   });
+  plazaVisitRef.current = network.active?.room.kind === 'plaza' ? network.active : null;
+  const activeRoomId = network.active?.room.id;
+  const activeRosterIds = useMemo(
+    () =>
+      network.active
+        ? new Set(network.active.room.roster.map((member) => member.id))
+        : undefined,
+    [network.active],
+  );
+  const activeSeatChoices =
+    pose?.item && seatKindForItem(pose.item)
+      ? seatChoices(pose.item, rosterForSeatItem(pose.item), user?.id, pose.seat)
+      : undefined;
+  const pickerChoices = seatPicker
+    ? seatChoices(seatPicker, rosterForSeatItem(seatPicker), user?.id)
+    : [];
+  useEffect(() => {
+    if (!seatPicker) return;
+    if (pose) {
+      setSeatPicker(null);
+      return;
+    }
+    const nearId =
+      !layout && target >= 3
+        ? CAMPUS_BENCHES[target - 3]?.id
+        : layout && target >= 3
+          ? layout.items[target - 3]?.id
+          : undefined;
+    if (nearId !== seatPicker.id) setSeatPicker(null);
+  }, [seatPicker, pose, target, layout]);
   useEffect(() => {
     if (!library && !fallback) {
       network.signal();
@@ -881,7 +1099,8 @@ export default function Campus({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [isActive, library, directory, editing, pose, busy]);
   useEffect(() => {
-    if (!isActive || library || fallback || directory || editing || pose || busy) return;
+    if (!isActive || library || fallback || directory || editing || pose || busy || seatPicker)
+      return;
     function down(e: KeyboardEvent) {
       if ((e.target as HTMLElement).closest('input,textarea,select,[role="dialog"]')) return;
       if (e.code === 'KeyE' && !e.repeat) interact.current();
@@ -904,7 +1123,7 @@ export default function Campus({
       window.removeEventListener('keyup', up);
       window.removeEventListener('blur', reset);
     };
-  }, [isActive, p, library, fallback, directory, editing, pose, busy, clearCameraPointers]);
+  }, [isActive, p, library, fallback, directory, editing, pose, busy, seatPicker, clearCameraPointers]);
   if (library)
     return (
       <Library3D
@@ -936,6 +1155,19 @@ export default function Campus({
       {message && (
         <div role="alert" className="campus-message">
           {message}
+        </div>
+      )}
+      {seatPicker && !pose && (
+        <div className="campus-seat-layer">
+          <SeatPicker
+            title={
+              seatKindForItem(seatPicker) === 'bench' ? 'Choose a bench seat' : 'Choose a sofa seat'
+            }
+            choices={pickerChoices}
+            onPick={(seat) => void pickSeat(seat)}
+            onClose={() => setSeatPicker(null)}
+            busy={busy}
+          />
         </div>
       )}
       {editing && visit && visit.room.owner_id === user?.id && (
@@ -988,6 +1220,8 @@ export default function Campus({
                 }
               : undefined
           }
+          seatChoices={activeSeatChoices}
+          onSwitchSeat={(seat) => void switchSeat(seat)}
           tv={visit?.room.tv || soloTV}
           game={visit?.room.game || {}}
           user={visit ? user!.id : ''}
@@ -1179,6 +1413,9 @@ export default function Campus({
           )}
           <Walker
             peers={network.peers}
+            roomId={activeRoomId}
+            rosterIds={activeRosterIds}
+            smoothedPeersRef={smoothedPeersRef}
             pose={pose}
             food={food}
             foodAt={foodAt}
@@ -1186,7 +1423,7 @@ export default function Campus({
             p={p}
             world={world}
             near={near}
-            paused={!isActive || !isPageVisible || directory || busy || editing || !!pose}
+            paused={!isActive || !isPageVisible || directory || busy || editing || !!pose || !!seatPicker}
             cameraTargetRef={cameraTargetRef}
             cameraYawRef={cameraYawRef}
             doorMaskRef={doorMaskRef}

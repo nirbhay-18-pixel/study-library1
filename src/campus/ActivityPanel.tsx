@@ -1,6 +1,8 @@
 import { useEffect, useState } from 'react';
 import { Panel } from './Directory';
 import { positionAt, type Pose } from './activities';
+import { SeatPicker } from './SeatPicker';
+import type { SeatChoice, SeatSlot } from './seating';
 import {
   DRINK_OPTIONS,
   FOOD_CATEGORIES,
@@ -214,6 +216,8 @@ export function Activities({
   lightsOff = false,
   onToggleLights,
   onToggleBenchMode,
+  seatChoices,
+  onSwitchSeat,
   tv,
   game,
   user,
@@ -230,6 +234,8 @@ export function Activities({
   lightsOff?: boolean;
   onToggleLights?: () => void;
   onToggleBenchMode?: () => void;
+  seatChoices?: readonly SeatChoice[];
+  onSwitchSeat?: (seat: SeatSlot) => void;
   tv: TV;
   game: Game;
   user: string;
@@ -296,6 +302,15 @@ export function Activities({
 
   return (
     <div className="campus-food-dock">
+      {seatChoices && onSwitchSeat && (
+        <SeatPicker
+          compact
+          title={pose.item?.id?.startsWith('bench-') ? 'Bench seat' : 'Sofa seat'}
+          choices={seatChoices}
+          onPick={onSwitchSeat}
+          busy={busy}
+        />
+      )}
       {(a === 'sit' || a === 'eat') && menuOpen && (
         <div className="campus-fruit-card" role="region" aria-label="Dining and refreshments menu">
           <div className="campus-fruit-header">

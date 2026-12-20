@@ -15,6 +15,7 @@ import {
 } from './rooms';
 import { packet, verifier, verify, type Frame } from './protocol';
 import type { Pose } from './activities';
+import { frameSeatMatchesRoster } from './seating';
 
 const PEER_STALE_MS = 65_000;
 
@@ -43,6 +44,8 @@ export function useNetwork(args: Args) {
   live.current = { ...args, current };
   const dirty = useRef(false);
   const flushRef = useRef<(() => void) | null>(null);
+  const refreshRef = useRef<(() => Promise<Room | null>) | null>(null);
+  const acceptRef = useRef<((room: Room) => void) | null>(null);
   const peers = useRef(new Map<string, Peer>());
 
   useEffect(() => {
@@ -197,9 +200,11 @@ export function useNetwork(args: Args) {
             const rosterById = new Map(room.roster.map((m) => [m.id, m]));
             for (const [id, pf] of pendingFrames) {
               const member = rosterById.get(id);
-              if (!member) {
+              if (!member || Date.now() - pf.seen > PEER_STALE_MS) {
                 pendingFrames.delete(id);
-              } else if (member.seat === pf.item) {
+              } else if (
+                frameSeatMatchesRoster(pf.item, pf.seat, pf.activity, room.items, member.seat)
+              ) {
                 pendingFrames.delete(id);
                 destinations.set(id, { ...pf, seen: Date.now() });
               }
@@ -228,6 +233,41 @@ export function useNetwork(args: Args) {
         Math.max(100, lastRead + 1000 - Date.now()),
       );
     }
+
+    function applySnapshot(room: Room) {
+      if (!active) return;
+      const cur = live.current.current;
+      if (cur && room.server_time < cur.room.server_time) return;
+      if (room.kind === 'plaza') {
+        setOutside((prev) =>
+          prev && prev.ticket === t && room.server_time >= prev.room.server_time
+            ? { ...prev, room }
+            : prev,
+        );
+      } else {
+        live.current.changed(room);
+      }
+    }
+
+    acceptRef.current = applySnapshot;
+    refreshRef.current = async () => {
+      if (!active) return null;
+      try {
+        const room = await rpc<Room>('read', { p_room: t.id, p_lease: t.lease });
+        if (!active) return null;
+        applySnapshot(room);
+        return room;
+      } catch (e) {
+        if (!active) return null;
+        if ((e as { code?: string }).code === '42501') {
+          if (t.id === plazaId) {
+            setOutside(null);
+            report('Solo');
+          } else live.current.expired();
+        }
+        return null;
+      }
+    };
 
     function scheduleReconnect(delayMs?: number) {
       if (!active || reconnectTimer !== null) return;
@@ -299,17 +339,19 @@ export function useNetwork(args: Args) {
             return keys.get(member.key);
           });
           if (!active || gen !== channelGen || !f) return;
-          const latestRoster = live.current.current?.room.roster;
-          const member = latestRoster?.find((m) => m.id === f.id);
+          const latestRoom = live.current.current?.room;
+          const member = latestRoom?.roster.find((m) => m.id === f.id);
           if (!member || f.seq <= (latest.get(member.key) ?? 0)) return;
           latest.set(member.key, f.seq);
           if (f.dirty) read();
           if (
-            f.activity &&
-            ['sleep', 'sit', 'eat', 'study', 'rest'].includes(f.activity) &&
-            f.item &&
-            !f.item.startsWith('bench-') &&
-            member.seat !== f.item
+            !frameSeatMatchesRoster(
+              f.item,
+              f.seat,
+              f.activity,
+              latestRoom?.items ?? [],
+              member.seat,
+            )
           ) {
             pendingFrames.set(f.id, { ...f, seen: Date.now() });
             read();
@@ -367,6 +409,7 @@ export function useNetwork(args: Args) {
         color,
         activity: pose?.action,
         item: pose?.item?.id,
+        seat: pose?.seat,
         food: pose?.action === 'eat' && food ? food.slice(0, 24) : undefined,
         foodAt: pose?.action === 'eat' && foodAt ? Math.trunc(foodAt) : undefined,
         doorOpen: doorBits > 0 ? doorBits : undefined,
@@ -463,6 +506,8 @@ export function useNetwork(args: Args) {
       window.removeEventListener('online', resume);
       destinations.clear();
       pendingFrames.clear();
+      refreshRef.current = null;
+      acceptRef.current = null;
       teardownChannel(currentChannel);
       currentChannel = null;
       release(t);
@@ -471,9 +516,12 @@ export function useNetwork(args: Args) {
   return {
     peers,
     status: ticket ? status : outdoor && user && visible ? status : '',
+    active: current,
     signal: () => {
       dirty.current = true;
       flushRef.current?.();
     },
+    refresh: () => refreshRef.current?.() ?? Promise.resolve(null),
+    accept: (room: Room) => acceptRef.current?.(room),
   };
 }

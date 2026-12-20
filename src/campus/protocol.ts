@@ -1,5 +1,6 @@
 import { encode } from './rooms';
 import type { Activity } from './activities';
+import type { SeatSlot } from './seating';
 export type Frame = {
   room: string;
   id: string;
@@ -12,6 +13,7 @@ export type Frame = {
   color: string;
   activity?: Activity;
   item?: string;
+  seat?: SeatSlot;
   food?: string;
   foodAt?: number;
   doorOpen?: number;
@@ -55,6 +57,7 @@ export async function verify(
       ![f.x, f.z, f.yaw].every((i) => Number.isFinite(i) && Math.abs(i) <= 96) ||
       (f.food !== undefined && (typeof f.food !== 'string' || f.food.length > 24)) ||
       (f.foodAt !== undefined && (!Number.isSafeInteger(f.foodAt) || f.foodAt < 0)) ||
+      (f.seat !== undefined && !['left', 'middle', 'right'].includes(f.seat)) ||
       (f.doorOpen !== undefined && (!Number.isSafeInteger(f.doorOpen) || f.doorOpen < 0 || f.doorOpen > 3)) ||
       (f.activity &&
         !['sleep', 'sit', 'eat', 'phone', 'watch', 'play', 'rest', 'study', 'read'].includes(f.activity))

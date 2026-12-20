@@ -4,6 +4,93 @@ import type { Item } from './catalog';
 export type Point = { x: number; z: number };
 export type World = { width: number; length: number; obstacles: Box2D[] };
 export type CampusBench = { id: string; x: number; z: number; turn: number };
+export type PlayerCollider = {
+  prevX: number;
+  prevZ: number;
+  x: number;
+  z: number;
+  radius?: number;
+};
+
+export const PLAYER_COLLISION_RADIUS = 0.28;
+const COLLISION_SUBSTEP_MAX_METERS = 0.08;
+const COLLISION_MAX_SUBSTEPS = 32;
+const COLLISION_EPS = 1e-6;
+
+export function isClearOfPlayers(
+  p: Point,
+  colliders: readonly PlayerCollider[] | undefined,
+  selfRadius = PLAYER_COLLISION_RADIUS,
+): boolean {
+  if (!colliders || colliders.length === 0) return true;
+  for (const c of colliders) {
+    const minDist = selfRadius + (c.radius ?? PLAYER_COLLISION_RADIUS);
+    if (Math.hypot(p.x - c.x, p.z - c.z) < minDist - COLLISION_EPS) return false;
+  }
+  return true;
+}
+
+/**
+ * Returns the first dynamic collider blocking a relative swept substep from (px, pz)
+ * moving by (sx, sz) while each collider moves from (c0x, c0z) by (rx, rz).
+ *
+ * Normal convention: outward unit normal (nx, nz) points FROM the remote collider
+ * TOWARD the local player. Moving away from or tangentially to an existing overlap
+ * (dot(d0, rel) >= 0) is always allowed so players can never be trapped.
+ */
+function findBlockingCollider(
+  px: number,
+  pz: number,
+  sx: number,
+  sz: number,
+  colliders: readonly PlayerCollider[],
+  t0: number,
+  t1: number,
+  selfRadius: number,
+): { nx: number; nz: number; rx: number; rz: number } | null {
+  let closestT = Number.POSITIVE_INFINITY;
+  let hit: { nx: number; nz: number; rx: number; rz: number } | null = null;
+  for (const c of colliders) {
+    const c0x = c.prevX + (c.x - c.prevX) * t0;
+    const c0z = c.prevZ + (c.z - c.prevZ) * t0;
+    const c1x = c.prevX + (c.x - c.prevX) * t1;
+    const c1z = c.prevZ + (c.z - c.prevZ) * t1;
+    const rx = c1x - c0x;
+    const rz = c1z - c0z;
+    const relX = sx - rx;
+    const relZ = sz - rz;
+    const d0x = px - c0x;
+    const d0z = pz - c0z;
+    const approachDot = d0x * relX + d0z * relZ;
+    // Allow staying still, moving tangentially, or walking out of an existing overlap.
+    if (approachDot >= -1e-9) continue;
+
+    const minDist = selfRadius + (c.radius ?? PLAYER_COLLISION_RADIUS);
+    const minDistSq = minDist * minDist;
+    const relLenSq = relX * relX + relZ * relZ;
+    const tMin =
+      relLenSq > 1e-12 ? Math.max(0, Math.min(1, -approachDot / relLenSq)) : 0;
+    const closestX = d0x + relX * tMin;
+    const closestZ = d0z + relZ * tMin;
+    if (closestX * closestX + closestZ * closestZ < minDistSq - COLLISION_EPS && tMin < closestT) {
+      const dist0 = Math.hypot(d0x, d0z);
+      if (dist0 > 1e-9) {
+        closestT = tMin;
+        hit = { nx: d0x / dist0, nz: d0z / dist0, rx, rz };
+      } else {
+        const relLen = Math.hypot(relX, relZ);
+        closestT = tMin;
+        hit = {
+          nx: relLen > 1e-9 ? -relX / relLen : 1,
+          nz: relLen > 1e-9 ? -relZ / relLen : 0,
+          rx,
+          rz,
+        };
+      }
+    }
+  }
+  return hit;
+}
 
 export const box = (x: number, z: number, w: number, d: number, maxY?: number): Box2D => ({
   minX: x - w / 2,
@@ -53,7 +140,14 @@ export function getInteriorDoorElevation(x: number, z: number, roomLength: numbe
   return 0;
 }
 
-export function walk(p: Point, dx: number, dz: number, w: World, openDoorMask = 0) {
+export function walk(
+  p: Point,
+  dx: number,
+  dz: number,
+  w: World,
+  openDoorMask = 0,
+  dynamicColliders?: readonly PlayerCollider[],
+) {
   const isPlaza = w === plaza;
   const closedDoorBlocking = (x: number, z: number) =>
     isPlaza &&
@@ -78,8 +172,89 @@ export function walk(p: Point, dx: number, dz: number, w: World, openDoorMask = 
       w.obstacles.every((b) => distance({ x, z }, b) > 0.3)
     );
   };
-  if (clear(p.x + dx, p.z)) p.x += dx;
-  if (clear(p.x, p.z + dz)) p.z += dz;
+
+  // Resolve static axes exactly as for a solo walker before testing peer motion.
+  if (!clear(p.x + dx, p.z)) dx = 0;
+  if (!clear(p.x + dx, p.z + dz)) dz = 0;
+  if (dx === 0 && dz === 0) return;
+  if (!dynamicColliders?.length ||
+      !findBlockingCollider(p.x, p.z, dx, dz, dynamicColliders, 0, 1, PLAYER_COLLISION_RADIUS)) {
+    p.x += dx;
+    p.z += dz;
+    return;
+  }
+
+  let maxRemoteDisp = 0;
+  for (const c of dynamicColliders) {
+    const d = Math.hypot(c.x - c.prevX, c.z - c.prevZ);
+    if (d > maxRemoteDisp) maxRemoteDisp = d;
+  }
+  const totalDisp = Math.max(Math.hypot(dx, dz), maxRemoteDisp);
+  const steps = Math.min(
+    COLLISION_MAX_SUBSTEPS,
+    Math.max(1, Math.ceil(totalDisp / COLLISION_SUBSTEP_MAX_METERS)),
+  );
+  const sx = dx / steps;
+  const sz = dz / steps;
+
+  const tryStep = (mx: number, mz: number, t0: number, t1: number): boolean => {
+    if (mx === 0 && mz === 0) return false;
+    if (!clear(p.x + mx, p.z + mz)) return false;
+    if (
+      findBlockingCollider(
+        p.x,
+        p.z,
+        mx,
+        mz,
+        dynamicColliders,
+        t0,
+        t1,
+        PLAYER_COLLISION_RADIUS,
+      )
+    ) {
+      return false;
+    }
+    p.x += mx;
+    p.z += mz;
+    return true;
+  };
+
+  for (let i = 0; i < steps; i++) {
+    const t0 = i / steps;
+    const t1 = (i + 1) / steps;
+    const blocker = findBlockingCollider(
+      p.x,
+      p.z,
+      sx,
+      sz,
+      dynamicColliders,
+      t0,
+      t1,
+      PLAYER_COLLISION_RADIUS,
+    );
+    if (!blocker) {
+      // No dynamic player blocks the full step: keep existing static axis-slide behavior.
+      if (clear(p.x + sx, p.z + sz)) {
+        p.x += sx;
+        p.z += sz;
+      } else {
+        tryStep(sx, 0, t0, t1);
+        tryStep(0, sz, t0, t1);
+      }
+      continue;
+    }
+
+    // Remove the inward normal component along the outward normal (from remote toward local).
+    const inwardDot = sx * blocker.nx + sz * blocker.nz;
+    if (inwardDot < 0) {
+      const tanX = sx - inwardDot * blocker.nx;
+      const tanZ = sz - inwardDot * blocker.nz;
+      if (tryStep(tanX, tanZ, t0, t1)) continue;
+    }
+    // Axis-aligned slide fallbacks when tangent hits a wall or a second player.
+    if (tryStep(sx, 0, t0, t1)) continue;
+    tryStep(0, sz, t0, t1);
+  }
 }
 
 export const CAMPUS_BENCHES: readonly CampusBench[] = [

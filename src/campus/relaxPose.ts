@@ -57,6 +57,22 @@ export function shortestAngleDelta(from: number, to: number): number {
   return delta;
 }
 
+/** Eased scalar interpolation between two Relax joint offsets (e.g. world shoulder height). */
+export function blendRelaxScalar(from: number, to: number, progress: number): number {
+  if (!Number.isFinite(from) || !Number.isFinite(to)) return to;
+  return from + (to - from) * easeRelaxTransition(progress);
+}
+
+// Relax, Read and standing share an upright character root and an X-tilted torso.
+// Measure height above that root so moving the whole avatar carries both endpoints.
+export function shoulderHeight(pivotY: number, tilt: number, localY: number, localZ: number) {
+  return pivotY + Math.cos(tilt) * localY - Math.sin(tilt) * localZ;
+}
+
+export function shoulderLocalY(height: number, pivotY: number, tilt: number, localZ: number) {
+  return (height - pivotY + Math.sin(tilt) * localZ) / Math.cos(tilt);
+}
+
 /** Eased shortest-angle Euler interpolation between two joint rotations. */
 export function blendRelaxEuler(
   from: EulerTriple,
